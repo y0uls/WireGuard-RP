@@ -7079,7 +7079,9 @@ border:1px solid var(--line);background:var(--card);color:var(--text);cursor:poi
 transition:background .15s,color .15s,border-color .15s}
 .icon-btn:hover{background:var(--soft)}.icon-btn.danger:hover{color:var(--bad);border-color:var(--bad)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow)}
-main{padding-top:16px;padding-bottom:4px}
+/* « main.wrap » et non « main » : le padding de .wrap (une classe) passait avant celui de
+   la balise, et la premiere carte collait a la barre du haut. */
+main.wrap{padding-top:16px;padding-bottom:4px}
 .alert{margin-bottom:12px;padding:10px 14px;border-radius:12px;background:var(--bad-soft);color:var(--bad);font-weight:600}
 .server{padding:12px 16px;margin-bottom:14px}
 .srv-main{display:flex;flex-wrap:wrap;align-items:center;gap:10px 28px}
