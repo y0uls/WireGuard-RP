@@ -17,7 +17,7 @@
 set -uo pipefail
 umask 077
 
-readonly WGPI_VERSION="1.9.0"
+readonly WGPI_VERSION="1.10.0"
 readonly WGPI_GH="y0uls/WireGuard-RP"
 readonly WGPI_BRANCH="main"
 readonly WGPI_REPO="https://github.com/$WGPI_GH"
@@ -76,6 +76,9 @@ readonly WEB_CONF="$STATE_DIR/web.conf"
 readonly WEB_DIR="$STATE_DIR/web"
 readonly WEB_UNIT="wg-pi-web.service"
 readonly WEB_DEFAULT_PORT=51821
+# Porte du réveil par raccourci (HTTP simple, dans le tunnel seulement) : 51822 ou le suivant
+# libre, jamais le port du panneau.
+readonly WAKE_DEFAULT_PORT=51822
 
 # Réglages enregistrés dans $SETTINGS_FILE (valeurs par défaut ci-dessous)
 WG_PORT=51820
@@ -2828,6 +2831,7 @@ cmd_check() {
       fail "Interface web arrêtée → sudo wg-pi web  (journal : journalctl -u $WEB_UNIT)"; (( problems++ ))
     fi
   fi
+  wake_diag || (( problems++ ))
 
   now=$(date +%s)
   local name state off_names=""
@@ -3016,10 +3020,12 @@ cmd_restore() {
   # L'interface web était activée dans la sauvegarde : on la remet en route (pas si elle avait été coupée)
   if [[ $(web_conf_get enabled) == 1 && -n $(web_conf_get password) && -s $WEB_DIR/cert.pem ]] &&
      ensure_packages python3 openssl; then
-    local wport
+    local wport wporte
     wport=$(web_conf_get port)
+    wporte=$(web_conf_get porte_reveil)
     web_write_unit
     web_ufw allow "$wport"
+    [[ -n $(web_conf_get wake_key) && -n $wporte ]] && web_ufw_porte allow "$wporte"
     if web_start "$wport"; then ok "Interface web réactivée : $(web_url "$LAN_IP" "$wport")"
     else warn "Interface web non redémarrée : sudo wg-pi web"
     fi
@@ -3035,7 +3041,7 @@ cmd_uninstall() {
   fi
   ask_yn "Faire une sauvegarde avant ?" o && cmd_backup
   systemctl disable --now "wg-quick@$WG_IF" >>"$LOG_FILE" 2>&1
-  local t wport
+  local t wport wporte
   for t in wg-pi-duckdns wg-pi-upnp wg-pi-update-check; do
     systemctl disable --now "$t.timer" >/dev/null 2>&1
     rm -f "$UNIT_DIR/$t.service" "$UNIT_DIR/$t.timer"
@@ -3046,6 +3052,10 @@ cmd_uninstall() {
     rm -f "$UNIT_DIR/$WEB_UNIT"
     [[ -n $wport ]] && web_ufw delete "$wport"
   fi
+  # Hors du bloc ci-dessus : une clé créée après « web off » rouvre la porte sans service
+  # installé, et son autorisation UFW ne doit pas survivre à la désinstallation.
+  wporte=$(web_conf_get porte_reveil)
+  [[ -n $wporte ]] && web_ufw_porte delete "$wporte"
   systemctl daemon-reload
   (( UPNP )) && command -v upnpc >/dev/null 2>&1 && upnpc -m "$LAN_IF" -d "$WG_PORT" UDP >/dev/null 2>&1
   if command -v ufw >/dev/null 2>&1 && LC_ALL=C ufw status 2>/dev/null | grep -q "^Status: active"; then
@@ -3169,24 +3179,29 @@ cmd_reboot() {
 # ----------------------------------------------------------------------------
 web_conf_get() { sed -n "s/^$1=//p" "$WEB_CONF" 2>/dev/null | head -n1; }
 
+# web_conf_set et web_conf_del rendent l'échec de l'écriture : « Supprimer la clé de réveil »
+# ne doit jamais annoncer un succès alors que l'ancienne clé ouvre encore la porte.
 web_conf_set() {
-  local tmp
-  install -d -m 700 "$STATE_DIR"
+  local tmp rc
+  install -d -m 700 "$STATE_DIR" || return 1
   tmp=$(mktemp) || return 1
   { grep -v "^$1=" "$WEB_CONF" 2>/dev/null; printf '%s=%s\n' "$1" "$2"; } >"$tmp"
-  atomic_write "$WEB_CONF" <"$tmp"
+  atomic_write "$WEB_CONF" 600 <"$tmp"
+  rc=$?
   rm -f "$tmp"
-  chmod 600 "$WEB_CONF"
+  return $rc
 }
 
 # Retire une clé du fichier de configuration du panneau.
 web_conf_del() {
-  local tmp
+  local tmp rc
   [[ -f $WEB_CONF ]] || return 0
   tmp=$(mktemp) || return 1
   grep -v "^$1=" "$WEB_CONF" 2>/dev/null >"$tmp"
   atomic_write "$WEB_CONF" 600 <"$tmp"
+  rc=$?
   rm -f "$tmp"
+  return $rc
 }
 
 tcp_port_in_use() { [[ -n $(ss -Hltn "sport = :$1" 2>/dev/null) ]]; }
@@ -3279,11 +3294,202 @@ web_set_password() {
     fail "Ce mot de passe est celui de l'administrateur : il donnerait l'accès complet."
     return 1
   fi
+  # La clé de réveil est recopiée en clair dans le téléphone : un mot de passe identique la
+  # transformerait en accès au panneau. Refus net, sans redemander (pas de boucle).
+  if printf '%s' "$p1" | web_egale_cle_reveil; then
+    fail "Ce mot de passe est votre clé de réveil : choisissez-en un autre."
+    return 1
+  fi
   hash=$(printf '%s' "$p1" | web_hash_password) || return 1
   [[ $hash == pbkdf2_sha256\$* ]] || return 1
   web_conf_set "$cle" "$hash"
   (( generated )) && warn "Mot de passe généré (notez-le, il ne sera plus affiché) : $p1"
   return 0
+}
+
+# ----------------------------------------------------------------------------
+# Clé de réveil et porte du raccourci (sudo wg-pi web cle-reveil). Aucune de ces fonctions
+# ne lit les réglages ni ne prend le verrou : c'est cmd_web qui s'en charge.
+# ----------------------------------------------------------------------------
+
+# Clé générée : 32 caractères parmi [a-z0-9] (plus de 160 bits), rien que la correction
+# automatique d'un téléphone puisse altérer.
+web_cle_generer() {
+  python3 -I -c '
+import secrets, string
+abc = string.ascii_lowercase + string.digits
+print("".join(secrets.choice(abc) for _ in range(32)))'
+}
+
+# Empreinte rapide « sha256$<hex> » du secret lu sur l'entrée standard, octet pour octet :
+# rien n'y est ajouté (les appelants passent par printf '%s'). Une clé générée est assez
+# longue pour que PBKDF2 soit inutile, et sa vérification reste instantanée.
+web_empreinte_rapide() {
+  python3 -I -c '
+import hashlib, sys
+print("sha256$" + hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+}
+
+# Le secret lu sur l'entrée standard est-il la clé de réveil actuelle ? L'empreinte stockée
+# dit comment la vérifier : rapide pour une clé générée, PBKDF2 pour une clé choisie.
+web_egale_cle_reveil() {
+  local stored
+  stored=$(web_conf_get wake_key)
+  case $stored in
+    'sha256$'?*)        [[ $(web_empreinte_rapide) == "$stored" ]] ;;
+    'pbkdf2_sha256$'?*) web_password_matches "$stored" ;;
+    *)                  return 1 ;;
+  esac
+}
+
+# Vrai si la clé n'a que des caractères ASCII imprimables sans espace (codes 33 à 126). Une
+# autre serait enregistrée sans jamais pouvoir ouvrir la porte : celle-ci refuse une clé
+# contenant une espace, et http.server décode les en-têtes en latin-1. En locale C,
+# [:graph:] couvre exactement cet intervalle (aucun octet au-delà de 127).
+web_cle_imprimable() {
+  local LC_ALL=C
+  [[ $1 != *[![:graph:]]* ]]
+}
+
+# Port de la porte : WAKE_DEFAULT_PORT ou le suivant libre, jamais celui du panneau.
+web_porte_choisir() {
+  local p panneau
+  panneau=$(web_conf_get port)
+  for (( p = WAKE_DEFAULT_PORT; p <= 65535; p++ )); do
+    [[ $p == "$panneau" ]] && continue
+    tcp_port_in_use "$p" && continue
+    echo "$p"
+    return 0
+  done
+  return 1
+}
+
+# web_ufw_porte allow|delete <port> : la porte n'est ouverte qu'aux appareils du VPN, vers
+# l'adresse du Pi dans le tunnel, et seulement si UFW est actif (mêmes tests que web_ufw).
+web_ufw_porte() {
+  command -v ufw >/dev/null 2>&1 || return 0
+  LC_ALL=C ufw status 2>/dev/null | grep -q "^Status: active" || return 0
+  if [[ $1 == allow ]]; then
+    ufw allow in on "$WG_IF" from "$WG_NET4.0/24" to "$WG_NET4.1" port "$2" proto tcp comment "wg-pi reveil" >>"$LOG_FILE" 2>&1
+  else
+    ufw delete allow in on "$WG_IF" from "$WG_NET4.0/24" to "$WG_NET4.1" port "$2" proto tcp >>"$LOG_FILE" 2>&1
+  fi
+}
+
+# web_cle_reveil [--choisir] [--json] : crée (ou remplace) la clé de réveil et ouvre la porte
+# du raccourci. Code 3 : la clé choisie est l'un des mots de passe du panneau ; 1 : autre échec.
+# La clé générée n'est affichée qu'ici, une seule fois : jamais par warn, jamais au journal.
+web_cle_reveil() {
+  local a choisir=0 json=0 cle="" cle2="" hash port
+  for a in "$@"; do
+    case $a in
+      --choisir) choisir=1 ;;
+      --json)    json=1 ;;
+      *) fail "Usage : sudo wg-pi web cle-reveil [--choisir] [--json]"; return 1 ;;
+    esac
+  done
+  if [[ -z $(web_conf_get password) ]]; then
+    fail "Activez d'abord l'interface web : sudo wg-pi web"
+    return 1
+  fi
+  if (( choisir )); then
+    # Saisie masquée seulement devant un terminal ; les questions vont sur la sortie
+    # d'erreur, pour que --json ne porte jamais que le JSON.
+    if [[ -t 0 ]] && (( ! AUTO )); then
+      printf '%s ' "${BOLD}?${RESET} Clé de réveil (12 à 128 caractères) :" >&2
+      IFS= read -rs cle || cle=""
+      echo >&2
+      printf '%s ' "${BOLD}?${RESET} Retapez-la pour confirmer :" >&2
+      IFS= read -rs cle2 || cle2=""
+      echo >&2
+      if [[ $cle != "$cle2" ]]; then
+        fail "Les deux saisies sont différentes : rien n'a été changé."
+        return 1
+      fi
+    else
+      # Toute l'entrée standard, moins le saut de ligne final. Le panneau passe la clé
+      # par ici : jamais en argument (visible dans « ps »), jamais dans le journal.
+      IFS= read -r -d '' cle || true
+      cle=${cle%$'\n'}
+    fi
+    # Vide : échec, jamais une clé générée à la place.
+    if [[ -z $cle ]]; then
+      fail "Aucune clé reçue : rien n'a été changé."
+      return 1
+    fi
+    if ! web_cle_imprimable "$cle"; then
+      fail "La clé ne doit contenir que des lettres, chiffres et symboles, sans espace ni accent."
+      return 1
+    fi
+    # Toujours de l'ASCII ici : la longueur en octets est bien celle en caractères
+    if (( ${#cle} < 12 || ${#cle} > 128 )); then
+      fail "La clé de réveil doit faire de 12 à 128 caractères."
+      return 1
+    fi
+    # Elle sera recopiée en clair dans le téléphone : identique à un mot de passe, elle
+    # ouvrirait le panneau à qui lit le raccourci.
+    if printf '%s' "$cle" | web_password_matches "$(web_conf_get password)" ||
+       printf '%s' "$cle" | web_password_matches "$(web_conf_get password_ro)"; then
+      fail "Cette clé est l'un de vos mots de passe : choisissez-en une autre."
+      return 3
+    fi
+    hash=$(printf '%s' "$cle" | web_hash_password)
+    cle=""   # une clé choisie n'est jamais réaffichée
+    [[ $hash == 'pbkdf2_sha256$'?* ]] || { fail "L'empreinte de la clé n'a pas pu être calculée."; return 1; }
+  else
+    cle=$(web_cle_generer)
+    [[ $cle =~ ^[a-z0-9]{32}$ ]] || { fail "La clé de réveil n'a pas pu être générée."; return 1; }
+    hash=$(printf '%s' "$cle" | web_empreinte_rapide)
+    [[ $hash == 'sha256$'?* ]] || { fail "L'empreinte de la clé n'a pas pu être calculée."; return 1; }
+  fi
+  # Le port est choisi avant toute écriture : pas de clé enregistrée sans porte possible.
+  port=$(web_conf_get porte_reveil)
+  if valid_port "$port"; then
+    # Le nombre : « 05182 » recopié à la main donnerait « "port":05182 », qui n'est pas du
+    # JSON. web.conf est réécrit plus bas avec cette forme.
+    port=$((10#$port))
+  else
+    port=$(web_porte_choisir) || { fail "Aucun port libre pour la porte du réveil."; return 1; }
+  fi
+  if ! web_conf_set wake_key "$hash" || [[ $(web_conf_get wake_key) != "$hash" ]]; then
+    fail "La clé de réveil n'a pas pu être enregistrée dans $WEB_CONF."
+    return 1
+  fi
+  if [[ $(web_conf_get porte_reveil) != "$port" ]]; then
+    if ! web_conf_set porte_reveil "$port" || [[ $(web_conf_get porte_reveil) != "$port" ]]; then
+      fail "Le port du réveil n'a pas pu être enregistré dans $WEB_CONF."
+      return 1
+    fi
+  fi
+  web_ufw_porte allow "$port"
+  if (( json )); then
+    printf '{"cle":"%s","port":%s,"adresse":"%s"}\n' "$cle" "$port" "$WG_NET4.1"
+    return 0
+  fi
+  if (( choisir )); then
+    ok "Clé de réveil enregistrée : le réveil par raccourci est ouvert (port $port, depuis le VPN seulement)."
+  else
+    ok "Clé de réveil générée : le réveil par raccourci est ouvert (port $port, depuis le VPN seulement)."
+    txt "   Clé (notez-la, elle ne sera plus affichée) : ${BOLD}$cle${RESET}"
+  fi
+  txt "   Adresse du raccourci : ${BOLD}http://$WG_NET4.1:$port/api/v1/reveil/<ressource>${RESET}" \
+      "   Méthode POST, en-tête « Authorization: Bearer <clé> »." \
+      "   Pour la supprimer : ${BOLD}sudo wg-pi web cle-reveil off${RESET}"
+}
+
+# web_cle_reveil_off : supprime la clé et referme la porte. web.conf est relu : jamais de
+# succès annoncé tant que l'ancienne clé ouvrirait encore la porte.
+web_cle_reveil_off() {
+  local port
+  port=$(web_conf_get porte_reveil)
+  [[ -n $port ]] && web_ufw_porte delete "$port"
+  web_conf_del wake_key
+  web_conf_del porte_reveil
+  if [[ -n $(web_conf_get wake_key) || -n $(web_conf_get porte_reveil) ]]; then
+    fail "La clé de réveil n'a pas pu être retirée de $WEB_CONF."
+    return 1
+  fi
+  ok "Clé de réveil supprimée : le réveil par raccourci est fermé."
 }
 
 # web_ufw allow|delete <port> : autorise le panneau depuis le réseau local et le VPN si UFW est actif
@@ -3328,12 +3534,15 @@ web_start() {
 # web_url <hôte> <port> : adresse du panneau (sans « :443 », le port par défaut du HTTPS)
 web_url() { if [[ $2 == 443 ]]; then echo "https://$1"; else echo "https://$1:$2"; fi; }
 
-# Port proposé : 443 (adresse sans numéro) s'il est libre, sinon 51821 ou le suivant libre
+# Port proposé : 443 (adresse sans numéro) s'il est libre, sinon 51821 ou le suivant libre.
+# Jamais celui de la porte du réveil, qui paraît libre tant que le panneau est arrêté.
 web_pick_port() {
-  local p=443
-  if tcp_port_in_use "$p"; then
+  local p=443 porte
+  porte=$(web_conf_get porte_reveil)
+  valid_port "$porte" && porte=$((10#$porte))   # « 05182 » recopié à la main : 5182
+  if [[ $p == "$porte" ]] || tcp_port_in_use "$p"; then
     p=$WEB_DEFAULT_PORT
-    while tcp_port_in_use "$p"; do (( p++ )); done
+    while [[ $p == "$porte" ]] || tcp_port_in_use "$p"; do (( p++ )); done
   fi
   echo "$p"
 }
@@ -3354,7 +3563,7 @@ web_print_access() {
 }
 
 web_enable() {
-  local port inst
+  local port inst porte
   take_lock
   title "Interface web d'administration"
   ensure_packages python3 openssl || die "Impossible d'installer python3 et openssl."
@@ -3377,6 +3586,9 @@ web_enable() {
   fi
   web_write_unit
   web_ufw allow "$port"
+  # La porte du réveil, refermée par « web off », rouvre avec le panneau
+  porte=$(web_conf_get porte_reveil)
+  [[ -n $(web_conf_get wake_key) && -n $porte ]] && web_ufw_porte allow "$porte"
   if ! run "Démarrage de l'interface web (port $port)" web_start "$port"; then
     journalctl -u "$WEB_UNIT" -n 20 --no-pager >&2
     die "L'interface web ne démarre pas. Journal : journalctl -u $WEB_UNIT"
@@ -3387,24 +3599,33 @@ web_enable() {
 }
 
 web_disable() {
-  local port
+  local port porte
   take_lock
   port=$(web_conf_get port)
+  porte=$(web_conf_get porte_reveil)
   systemctl disable --now "$WEB_UNIT" >>"$LOG_FILE" 2>&1
   rm -f "$UNIT_DIR/$WEB_UNIT"
   systemctl daemon-reload
   [[ -n $port ]] && web_ufw delete "$port"
+  # La clé reste enregistrée (comme le mot de passe) ; la porte, elle, se referme
+  [[ -n $porte ]] && web_ufw_porte delete "$porte"
   web_conf_set enabled 0
   ok "Interface web désactivée (mot de passe et certificat conservés pour une prochaine activation)."
 }
 
 # web_set_port [port] : change le port du panneau ; en cas d'échec, revient à l'ancien
 web_set_port() {
-  local new=${1:-} old
+  local new=${1:-} old porte
   take_lock
   [[ -n $new ]] || ask new "Nouveau port de l'interface web (443 = adresse sans numéro de port)" "443"
   valid_port "$new" || die "Port invalide : un nombre entre 1 et 65535."
   new=$((10#$new))
+  # Jamais le port de la porte du réveil, même s'il paraît libre (panneau arrêté), et avant
+  # même la comparaison avec l'ancien port : ce port ne doit jamais être confirmé au panneau.
+  # Comparé en nombre : « 05182 » recopié à la main, c'est 5182 qu'écoute la porte.
+  porte=$(web_conf_get porte_reveil)
+  valid_port "$porte" && porte=$((10#$porte))
+  [[ $new == "$porte" ]] && die "Ce port est celui du réveil par raccourci : choisissez-en un autre."
   old=$(web_conf_get port)
   if [[ $new == "$old" ]]; then
     ok "L'interface web utilise déjà le port $new."
@@ -3461,8 +3682,14 @@ cmd_web() {
         ok "Compte de consultation activé."
         txt "   Ce mot de passe permet de ${BOLD}regarder${RESET} : voir les appareils, les débits et les"             "   accès. Il ne permet ni d'ajouter ou supprimer un appareil, ni de récupérer une"             "   configuration ou un QR code — ceux-ci contiennent la clé privée de l'appareil."             "   Pour le retirer : ${BOLD}sudo wg-pi web lecture-seule off${RESET}"
       fi ;;
+    cle-reveil)
+      # Sans « || die » : le code 3 (clé égale à un mot de passe) doit sortir tel quel pour
+      # le panneau. Sans redémarrage non plus : la porte relit web.conf d'elle-même.
+      take_lock
+      if [[ ${2:-} == off ]]; then web_cle_reveil_off; else web_cle_reveil "${@:2}"; fi
+      return $? ;;
     *)
-      die "Usage : sudo wg-pi web [on|off|password|lecture-seule [off]|port <numéro>]" ;;
+      die "Usage : sudo wg-pi web [on|off|password|lecture-seule [off]|cle-reveil [--choisir] [--json]|cle-reveil off|port <numéro>]" ;;
   esac
 }
 
@@ -3480,8 +3707,10 @@ cmd_web_serve() {
   app="$dir/web.py"
   web_app_source >"$app"
   # env plutôt qu'une affectation devant exec : WGPI_VERSION est en lecture seule dans ce script
+  # WGPI_VPN_ADDR / WGPI_VPN_NET : adresse du Pi et réseau du VPN, pour la porte du réveil
   exec env WGPI_WEB_PORT="$port" WGPI_BIN="$BIN_PATH" WGPI_VERSION="$WGPI_VERSION" WGPI_WEB_CONF="$WEB_CONF" \
     WGPI_WEB_DIR="$WEB_DIR" WGPI_CLIENTS="$CLIENTS_DIR" WGPI_REBOOT_FILE="$REBOOT_FILE" \
+    WGPI_VPN_ADDR="$WG_NET4.1" WGPI_VPN_NET="$WG_NET4.0/24" \
     python3 -I "$app"
 }
 
@@ -5236,6 +5465,380 @@ cmd_group() {
   esac
 }
 
+# --- réveil : paquet magique Wake-on-LAN et sonde ARP ------------------------
+# Module Python (bibliothèque standard seulement), lancé par cmd_wake via `python3 -I -c`.
+# Il s'importe sans effet de bord : ni socket, ni fil, ni fichier.
+wake_py_source() {
+  cat <<'PYEOF'
+import errno
+import select
+import socket
+import sys
+import time
+
+SO_BINDTODEVICE = 25
+
+
+def mac_octets(mac):
+    """Six octets depuis aa:bb:cc:dd:ee:ff ou aa-bb-cc-dd-ee-ff, toute casse."""
+    texte = str(mac).strip().replace("-", ":")
+    morceaux = texte.split(":")
+    if len(morceaux) != 6 or any(len(m) != 2 for m in morceaux):
+        raise ValueError("adresse MAC invalide")
+    try:
+        return bytes(int(m, 16) for m in morceaux)
+    except ValueError:
+        raise ValueError("adresse MAC invalide") from None
+
+
+def mac_texte(octets):
+    return ":".join("%02x" % o for o in octets)
+
+
+def paquet_magique(mac):
+    return bytes([255]) * 6 + mac_octets(mac) * 16
+
+
+def envoyer(mac, interface, destinations, ports=(9, 7), repetitions=3, intervalle=0.1):
+    paquet = paquet_magique(mac)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if interface:
+            s.setsockopt(socket.SOL_SOCKET, SO_BINDTODEVICE, interface.encode() + b"\0")
+        for i in range(repetitions):
+            if i:
+                time.sleep(intervalle)
+            for dest in destinations:
+                for port in ports:
+                    s.sendto(paquet, (dest, port))
+    finally:
+        s.close()
+
+
+def requete_arp(mac_src, ip_src, ip_cible):
+    src = mac_octets(mac_src)
+    return (bytes([255]) * 6 + src + bytes([8, 6])
+            + bytes([0, 1, 8, 0, 6, 4, 0, 1])
+            + src + socket.inet_aton(ip_src)
+            + bytes(6) + socket.inet_aton(ip_cible))
+
+
+def lire_reponse_arp(trame):
+    if len(trame) < 42 or trame[12:14] != bytes([8, 6]) or trame[20:22] != bytes([0, 2]):
+        return None
+    return socket.inet_ntoa(trame[28:32]), mac_texte(trame[22:28])
+
+
+def classer(reponses, attendues):
+    etats = {}
+    for ip, mac in attendues.items():
+        vues = {m.lower() for m in reponses.get(ip, ())}
+        if not vues:
+            etats[ip] = "eteint"
+        elif mac.lower() in vues:
+            etats[ip] = "allume"
+        else:
+            etats[ip] = "autre"
+    return etats
+
+
+# Rend les réponses brutes {ip: {mac vues}} : le classement se fait par couple adresse=MAC,
+# car deux ressources peuvent viser la même adresse avec deux MAC (la carte filaire et la
+# carte Wi-Fi d'un même PC). Classer par adresse donnait aux deux l'état de la dernière.
+def sonder(interface, ip_src, mac_src, cibles, delai=1.0, envois=3):
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+    reponses = {}
+    try:
+        s.bind((interface, 0))
+        debut = time.monotonic()
+        echeance = debut + delai
+        pas = delai / (envois + 1)
+        faits = 0
+        while True:
+            maintenant = time.monotonic()
+            if maintenant >= echeance:
+                break
+            if faits < envois and maintenant >= debut + faits * pas:
+                for ip in cibles:
+                    s.send(requete_arp(mac_src, ip_src, ip))
+                faits += 1
+                continue
+            attente = echeance - maintenant
+            if faits < envois:
+                attente = min(attente, debut + faits * pas - maintenant)
+            prets, _, _ = select.select([s], [], [], max(attente, 0))
+            if prets:
+                lu = lire_reponse_arp(s.recv(2048))
+                if lu and lu[0] in cibles:
+                    reponses.setdefault(lu[0], set()).add(lu[1])
+    finally:
+        s.close()
+    return reponses
+
+
+def nom_erreur(e):
+    if isinstance(e, OSError):
+        return errno.errorcode.get(e.errno, type(e).__name__)
+    return "ValueError"
+
+
+def main(argv):
+    try:
+        if len(argv) >= 5 and argv[0] == "envoi":
+            interface = None if argv[2] == "-" else argv[2]
+            ports = tuple(int(p) for p in argv[3].split(","))
+            envoyer(argv[1], interface, argv[4:], ports=ports)
+            return 0
+        if len(argv) >= 5 and argv[0] == "sonde":
+            couples = []
+            for couple in argv[4:]:
+                ip, sep, mac = couple.partition("=")
+                if not sep:
+                    raise ValueError("cible invalide")
+                couples.append((couple, ip, mac))
+            mac_octets(argv[3])
+            reponses = sonder(argv[1], argv[2], argv[3], {ip for _, ip, _ in couples})
+            # Une ligne « <ip>=<mac> <état> » par couple reçu, tel quel
+            for couple, ip, mac in couples:
+                print(couple + " " + classer(reponses, {ip: mac})[ip])
+            return 0
+        raise ValueError("usage : envoi|sonde")
+    except (OSError, ValueError) as e:
+        print(nom_erreur(e) + (" : " + str(e) if isinstance(e, ValueError) else ""), file=sys.stderr)
+        return 3 if argv[:1] == ["sonde"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+PYEOF
+}
+
+# Adresse de diffusion du réseau de la maison, calculée depuis LAN_IP/LAN_PREFIX.
+wake_diffusion() {
+  int2ip $(( $(ip2int "$LAN_IP") | (~$(prefix_mask "$LAN_PREFIX") & 0xFFFFFFFF) ))
+}
+
+# wake_envoyer <mac> <destination>... : le paquet magique, trois fois, ports 9 et 7, par
+# l'interface de la maison. WGPI_REVEIL_TEST=<port> détourne l'envoi vers 127.0.0.1:<port>
+# SANS liaison à l'interface : liée à eth0, la socket n'atteindrait jamais un écouteur
+# local. Rend le code de Python ; l'échec est expliqué sur la sortie d'erreur, et sa raison
+# courte (ENODEV, EPERM…) laissée dans WAKE_RAISON pour le journal de cmd_wake.
+wake_envoyer() {
+  local mac=$1 interface=$LAN_IF ports=9,7 err rc
+  shift
+  local -a destinations=("$@")
+  WAKE_RAISON=""
+  if [[ -n ${WGPI_REVEIL_TEST:-} ]]; then
+    interface=-
+    ports=$WGPI_REVEIL_TEST
+    destinations=(127.0.0.1)
+  fi
+  err=$(python3 -I -c "$(wake_py_source)" envoi "$mac" "$interface" "$ports" "${destinations[@]}" 2>&1 >/dev/null)
+  rc=$?
+  (( rc )) || return 0
+  # La dernière ligne : la seule si l'erreur vient du module, l'exception si c'est une trace
+  WAKE_RAISON=${err##*$'\n'}
+  WAKE_RAISON=${WAKE_RAISON:-erreur inconnue}
+  fail "Envoi du paquet de réveil impossible : ${err:-erreur inconnue}"
+  # LAN_IF est un relevé de l'installation : une carte renommée ou remplacée depuis.
+  [[ $err == ENODEV* ]] && fail "Interface « $LAN_IF » introuvable : sudo wg-pi box"
+  return "$rc"
+}
+
+# wake_sonde <ip>=<mac>... : sonde ARP sur l'interface de la maison. Une ligne
+# « <ip>=<mac> <état> » par couple ; rend le code de Python (3 : sonde impossible).
+wake_sonde() {
+  local mac_src
+  mac_src=$(cat "/sys/class/net/$LAN_IF/address" 2>/dev/null)
+  python3 -I -c "$(wake_py_source)" sonde "$LAN_IF" "$LAN_IP" "${mac_src:-$LAN_MAC}" "$@"
+}
+
+# Une ligne « <id>|<état>|<cible>|<mac>|<libellé> » par ressource qui a une MAC, dans
+# l'ordre du fichier. Seule une adresse unique du réseau de la maison part à la sonde : un
+# réseau, une adresse hors de la maison ou une MAC abîmée restent « inconnu » sans jamais
+# l'atteindre — une seule MAC abîmée ferait sinon échouer la sonde de toutes. Une sonde en
+# échec rend tout « inconnu » et laisse une ligne de journal, jamais un mot sur la sortie
+# standard : le panneau y lit du JSON.
+# L'état se lit par couple « <ip>=<mac> », pas par adresse : deux ressources sur la même
+# adresse avec deux MAC (cartes filaire et Wi-Fi d'un même PC) recevaient sinon toutes deux
+# l'état calculé pour la dernière — « une autre machine répond » sur la bonne MAC.
+# Le panneau sonde toutes les 15 s et le journal n'est jamais tourné (carte SD) : une même
+# panne n'y laisse qu'UNE ligne. Sa dernière erreur est gardée dans SYS_DIR (/run, effacé
+# au redémarrage), oubliée dès qu'une sonde réussit : la panne revenue se journalise.
+wake_etats() {
+  local id l t m ip e sortie i erreur derniere vue="$SYS_DIR/reveil-sonde-erreur"
+  local -a ids=() libelles=() cibles=() macs=() ips=() paires=()
+  local -A vus=()
+  while IFS='|' read -r id l t m; do
+    [[ -n $id && -n $m ]] || continue
+    t=$(access_res_target "$id")
+    ip=""
+    if [[ $t != */* || $t == */32 ]] && is_ipv4 "${t%/32}" && [[ -n $LAN_NET ]] &&
+       in_cidr "${t%/32}" "$LAN_NET" && access_valid_mac "$m"; then
+      ip=${t%/32}=$m
+      paires+=("$ip")
+    fi
+    ids+=("$id"); libelles+=("$l"); cibles+=("$t"); macs+=("$m"); ips+=("$ip")
+  done < <(access_rows RES)
+  if (( ${#paires[@]} )); then
+    if sortie=$(wake_sonde "${paires[@]}" 2>&1); then
+      while read -r ip e; do
+        case $e in allume|autre|eteint) vus[$ip]=$e ;; esac
+      done <<<"$sortie"
+      [[ -e $vue ]] && rm -f "$vue"
+    else
+      erreur=${sortie//$'\n'/ }
+      derniere=$(cat "$vue" 2>/dev/null)
+      if [[ $erreur != "$derniere" ]]; then
+        printf '[%s] réveil : sonde impossible, état inconnu pour toutes les machines (%s)\n' \
+          "$(date '+%F %T')" "$erreur" >>"$LOG_FILE"
+        install -d -m 700 "$SYS_DIR" 2>/dev/null && printf '%s\n' "$erreur" 2>/dev/null >"$vue"
+      fi
+    fi
+  fi
+  for i in "${!ids[@]}"; do
+    e=inconnu
+    [[ -n ${ips[i]} ]] && e=${vus[${ips[i]}]-inconnu}
+    printf '%s|%s|%s|%s|%s\n' "${ids[i]}" "$e" "${cibles[i]}" "${macs[i]}" "${libelles[i]}"
+  done
+}
+
+# Le réveil à distance dans « wg-pi check » : rien tant qu'aucune ressource n'a de MAC.
+# Rend 1 si un fail a été émis, 0 sinon (un avertissement ne compte pas). La clé n'est
+# jamais lue ici : seule sa présence compte. La porte n'est déclarée ouverte que si
+# l'écoute est sur l'adresse du Pi dans le VPN : un autre programme sur le même port
+# l'empêche justement d'écouter.
+wake_diag() {
+  local id m n=0 porteuse=non port st net rc=0
+  while IFS='|' read -r id _ _ m; do
+    [[ -n $id && -n $m ]] && n=$(( n + 1 ))
+  done < <(access_rows RES)
+  (( n > 0 )) || return 0
+  [[ $(cat "/sys/class/net/$LAN_IF/carrier" 2>/dev/null) == 1 ]] && porteuse=oui
+  info "Réveil à distance : $n ressource(s) réveillable(s), interface $LAN_IF (porteuse : $porteuse)"
+  if [[ $porteuse == non ]]; then
+    if [[ -e /sys/class/net/$LAN_IF ]]; then
+      warn "Aucune liaison sur l'interface « $LAN_IF » (câble débranché ?) : le paquet de réveil risque de ne pas partir."
+    else
+      warn "Interface « $LAN_IF » introuvable : le paquet de réveil ne partira pas → sudo wg-pi box"
+    fi
+  fi
+  if [[ -z $(web_conf_get wake_key) ]]; then
+    info "Réveil par raccourci : aucune clé (désactivé)"
+    return 0
+  fi
+  # « web off » referme la porte et retire son autorisation UFW, en gardant la clé : c'est
+  # voulu, pas une panne.
+  if [[ $(web_conf_get enabled) == 0 ]]; then
+    warn "Réveil par raccourci : clé enregistrée, mais l'interface web est désactivée, et la porte avec elle → sudo wg-pi web on"
+    return 0
+  fi
+  port=$(web_conf_get porte_reveil)
+  if ! valid_port "$port"; then
+    fail "La porte du réveil n'a pas de port : créez de nouveau la clé → sudo wg-pi web cle-reveil"
+    return 1
+  fi
+  # Le nombre, comme le panneau qui l'écoute : « 05182 » recopié à la main écoute sur 5182
+  port=$((10#$port))
+  if ss -Hltn "sport = :$port" 2>/dev/null |
+     awk -v a="$WG_NET4.1:$port" '$4 == a { f = 1 } END { exit !f }'; then
+    ok "Réveil par raccourci : porte $WG_NET4.1:$port"
+  else
+    fail "La porte du réveil n'écoute pas → journalctl -u ${WEB_UNIT%.service}"
+    rc=1
+  fi
+  # Lu une seule fois : un « grep -q » qui sort au premier motif ferait mourir ufw d'un
+  # SIGPIPE, et pipefail compterait l'échec d'ufw.
+  if command -v ufw >/dev/null 2>&1; then
+    st=$(LC_ALL=C ufw status 2>/dev/null)
+    net=${WG_NET4//./[.]}
+    # La ligne que « ufw status » affiche pour la règle de web_ufw_porte :
+    # « 10.8.0.1 51822/tcp on wg0   ALLOW   10.8.0.0/24   # wg-pi reveil »
+    if grep -q "^Status: active" <<<"$st" &&
+       ! grep -qE "^${net}[.]1 $port/tcp( on $WG_IF)? +ALLOW( IN)? +${net}[.]0/24( |$)" <<<"$st"; then
+      fail "Pare-feu UFW actif sans autorisation pour la porte du réveil ($port/tcp depuis le VPN) → sudo wg-pi web on"
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
+# --- réveil à distance ------------------------------------------------------
+# Ne prend PAS le verrou : la commande ne fait que lire access.conf, et un réveil doit
+# rester possible pendant une mise à jour. Les options vont dans n'importe quel ordre.
+cmd_wake() {
+  load_settings
+  local a nom="" etat=0 origine=cli id e t m l cible mac first=1 n=0
+  for a in "$@"; do
+    case $a in
+      --etat) etat=1 ;;
+      --origine=cli|--origine=panneau|--origine=raccourci) origine=${a#*=} ;;
+      # Vide compris : le panneau qui passerait un identifiant vide recevrait sinon la
+      # liste, avec le code 0 d'un réveil réussi.
+      ""|-*) die "Nom de ressource invalide : « $a »." ;;
+      *)
+        [[ -z $nom ]] || die "Une seule ressource à la fois : « $nom » ou « $a » ?"
+        nom=$a ;;
+    esac
+  done
+  if (( etat )); then
+    [[ -z $nom ]] || die "--etat s'emploie sans nom de ressource."
+    # Une LISTE et non un objet indexé par identifiant : « constructor » est un
+    # identifiant valide, et une propriété de tout objet JavaScript.
+    printf '['
+    while IFS='|' read -r id e _; do
+      (( first )) || printf ','
+      first=0
+      printf '{"id":"%s","etat":"%s"}' "$(json_esc "$id")" "$e"
+    done < <(wake_etats)
+    printf ']\n'
+    return 0
+  fi
+  if [[ -z $nom ]]; then
+    title "Réveil à distance"
+    while IFS='|' read -r id e t m l; do
+      n=$(( n + 1 ))
+      case $e in
+        allume) e="allumé" ;;
+        eteint) e="éteint" ;;
+        autre)  e="une autre machine répond à cette adresse" ;;
+        *)      e="état inconnu" ;;
+      esac
+      kv "$(pad "$id" 16)$l" "$t   $m   $e"
+    done < <(wake_etats)
+    echo
+    if (( n == 0 )); then
+      txt "Aucune ressource réveillable : ajoutez une MAC à une ressource" \
+          "(${BOLD}sudo wg-pi resource add <nom> <adresse> --mac=aa:bb:cc:dd:ee:ff${RESET})."
+    else
+      txt "Pour réveiller une machine : ${BOLD}sudo wg-pi wake <nom>${RESET}"
+    fi
+    echo
+    return 0
+  fi
+  access_res_exists "$nom" || die "Ressource inconnue : $nom"
+  cible=$(access_res_target "$nom")
+  mac=$(access_res_mac "$nom")
+  [[ -n $mac ]] ||
+    die "Cette ressource n'a pas d'adresse MAC : ajoutez-la avec Modifier la ressource dans le panneau, ou sudo wg-pi resource add $nom $cible --mac=…"
+  if [[ -n $LAN_NET ]] && is_ipv4 "${cible%/*}" && ! in_cidr "${cible%/*}" "$LAN_NET"; then
+    warn "« $cible » est hors du réseau de la maison ($LAN_NET) : le paquet part quand même, mais il n'atteindra sans doute pas la machine."
+  fi
+  if [[ $(cat "/sys/class/net/$LAN_IF/carrier" 2>/dev/null) == 0 ]]; then
+    warn "Aucune liaison sur l'interface « $LAN_IF » (câble débranché ?) : le paquet risque de ne pas partir."
+  fi
+  # Journalisé APRÈS l'envoi, avec son issue : une ligne écrite avant laissait croire, en cas
+  # d'échec, que le paquet était parti.
+  if ! wake_envoyer "$mac" 255.255.255.255 "$(wake_diffusion)"; then
+    printf '[%s] %s\n' "$(date '+%F %T')" "réveil de $nom ($mac) depuis $origine : échec ($WAKE_RAISON)" >>"$LOG_FILE"
+    return 1
+  fi
+  printf '[%s] %s\n' "$(date '+%F %T')" "réveil de $nom ($mac) depuis $origine : paquet envoyé" >>"$LOG_FILE"
+  # « envoyé », jamais « réveillée » : seul un échec LOCAL est détectable.
+  ok "Paquet de réveil envoyé à $(access_res_label "$nom") ($mac)."
+}
+
 # --- ressources de la maison ------------------------------------------------
 cmd_resource() {
   load_settings
@@ -5765,6 +6368,8 @@ import os
 import re
 import secrets
 import shutil
+import socket
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -5783,11 +6388,21 @@ WG_IF = os.environ.get("WGPI_WG_IF", "wg0")
 # redémarrage. Passé par le service, comme les autres chemins, pour qu'une instance de
 # développement puisse le déplacer.
 REBOOT_FILE = os.environ.get("WGPI_REBOOT_FILE", "/run/reboot-required")
+# Adresse du Pi dans le VPN et réseau du VPN, pour la porte du réveil. Passés par le service
+# et JAMAIS analysés ici, à l'import : une valeur vide ou abîmée ne doit pas empêcher le
+# panneau de démarrer.
+VPN_ADDR = os.environ.get("WGPI_VPN_ADDR", "")
+VPN_NET = os.environ.get("WGPI_VPN_NET", "")
 COOKIE = "wgpi_session"
 SESSION_TTL = 12 * 3600
 MAX_FAILS = 5
 BLOCK_SECONDS = 300
 CACHE_SECONDS = 30
+ETAT_SECONDS = 10   # état des ressources réveillables (« wg-pi wake --etat »)
+# Pendant ETAT_SUIVI secondes après un réveil réussi, la page relit l'état toutes les 3 s :
+# le cache tombe alors à ETAT_SECONDS_SUIVI, sinon il lui rendrait trois fois le même relevé.
+ETAT_SECONDS_SUIVI = 3
+ETAT_SUIVI = 120
 NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,15}")
 NEW_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,14}")  # pas de « - » en tête (pris pour une option)
 # Identifiants et destinations des règles. Jamais de « - » en tête : wg-pi recevrait
@@ -5849,7 +6464,202 @@ lock = threading.Lock()
 login_lock = threading.Lock()   # une vérification de mot de passe à la fois (limite le débit des essais)
 cache = {"time": 0.0, "data": None}   # dernier « wg-pi json » (appareils, réglages)
 cache_lock = threading.Lock()
+# Dernier « wg-pi wake --etat ». Ses verrous sont les SIENS, jamais cache_lock : une sonde
+# dure jusqu'à une seconde, et /api/state, interrogé en boucle, ne doit pas l'attendre.
+# etat_lock : une seule sonde à la fois. etat_court : quelques instructions seulement, pour
+# lire ou écrire le résultat et sa génération — c'est le seul que prend invalider_etat.
+# « reveil » : l'heure (monotone) du dernier réveil réussi, ou None.
+etat = {"time": 0.0, "data": None, "generation": 0, "reveil": None}
+etat_lock = threading.Lock()
+etat_court = threading.Lock()
 esc = html.escape
+
+# Réveil à distance. Le compte de consultation peut réveiller une ressource : envoyer un
+# paquet de réveil ne modifie aucune configuration. Le garde unique de do_POST laisse donc
+# passer cette liste blanche EXACTE, et elle seule, en correspondance complète : ni
+# sous-chemin, ni gestion de la clé (sous /api/cle-reveil/, volontairement hors de cette
+# liste). Toute route posée sous /api/reveil/ serait permise à ce compte : il n'y en a
+# aucune autre.
+LECTURE_PERMIS = re.compile(r"/api/logout|/api/reveil/[A-Za-z0-9_][A-Za-z0-9_-]{0,14}")
+# La seule adresse servie par la porte du raccourci (HTTP simple, dans le tunnel seulement)
+REVEIL_RE = re.compile(r"/api/v1/reveil/([A-Za-z0-9_][A-Za-z0-9_-]{0,14})")
+ANTI_RAFALE = 5   # secondes : un raccourci déclenché deux fois de suite n'envoie qu'un réveil
+# La réponse fixe de la porte quand l'envoi échoue côté Pi : elle renvoie à un diagnostic que
+# l'on peut lancer. Le détail va au journal du service (journalctl -u wg-pi-web).
+ECHEC_ENVOI = "Échec de l'envoi : lancez sudo wg-pi check sur le Pi."
+
+
+def permis_en_lecture(path):
+    """Vrai si le compte de consultation a droit à ce POST (liste blanche exacte)."""
+    return LECTURE_PERMIS.fullmatch(path) is not None
+
+
+def bearer(valeur):
+    """La clé d'un en-tête « Authorization: Bearer <clé> », ou None.
+
+    Le schéma est reconnu sans tenir compte de la casse et les espaces autour de la clé
+    sont retirés : les applications de raccourcis ne sont pas toutes rigoureuses. Un autre
+    schéma, une clé vide ou contenant une espace donnent None."""
+    morceaux = (valeur or "").split(None, 1)
+    if len(morceaux) != 2 or morceaux[0].lower() != "bearer":
+        return None
+    cle = morceaux[1].strip()
+    if not cle or any(c.isspace() for c in cle):
+        return None
+    return cle
+
+
+def cle_reveil_valide(cle, stockee):
+    """La clé correspond-elle à l'empreinte wake_key écrite par le CLI dans web.conf ?
+
+    « sha256$<hex> » : clé générée, assez longue pour qu'une empreinte rapide suffise.
+    « pbkdf2_sha256$… » : clé choisie, vérifiée comme les mots de passe du panneau.
+    Toute autre forme est refusée."""
+    stockee = stockee or ""
+    if stockee.startswith("sha256$"):
+        calc = hashlib.sha256(cle.encode("utf-8")).hexdigest()
+        # En octets : compare_digest refuse une chaîne non ASCII (web.conf abîmé)
+        return hmac.compare_digest(calc.encode(), stockee[len("sha256$"):].encode("utf-8"))
+    if stockee.startswith("pbkdf2_sha256$"):
+        return _verify(stockee, cle)
+    return False
+
+
+class Porte:
+    """Les règles de la porte du raccourci, sans aucun réseau : le gestionnaire lui passe la
+    requête et reçoit (statut, texte, ressource à réveiller ou None). Le statut 0 veut dire
+    « fermer la connexion sans répondre ».
+
+    Son compteur d'essais est le SIEN, avec ses propres verrous : rien de commun avec la
+    connexion au panneau (failures, lock, login_lock). Un raccourci qui se trompe de clé ne
+    peut pas bloquer la connexion au panneau, ni l'inverse."""
+
+    def __init__(self, reseau, adresse, pause=1.0):
+        self.reseau = ipaddress.ip_network(reseau, strict=False)
+        self.adresse = adresse
+        self.pause = pause
+        self.echecs = {}     # ip -> (essais comptés, jusqu'à) ; bloquée dès MAX_FAILS essais
+        self.derniers = {}   # ressource -> horodatage du dernier réveil envoyé
+        self._verrou = threading.Lock()       # protège echecs et derniers
+        self._verrou_cle = threading.Lock()   # une vérification PBKDF2 à la fois
+        self.en_cours = threading.BoundedSemaphore(2)   # au plus deux « wg-pi wake » en parallèle
+
+    def _purger(self, maintenant):
+        """Oublie les essais et blocages échus, et les réveils sortis de l'anti-rafale.
+        À appeler sous self._verrou."""
+        for ip in [ip for ip, (_, jusqua) in self.echecs.items() if jusqua <= maintenant]:
+            del self.echecs[ip]
+        for rid in [rid for rid, t in self.derniers.items() if maintenant - t >= ANTI_RAFALE]:
+            del self.derniers[rid]
+
+    def _attente(self, ip, maintenant):
+        """Minutes de blocage restantes pour cette adresse (0 : pas bloquée).
+        À appeler sous self._verrou."""
+        n, jusqua = self.echecs.get(ip, (0, 0))
+        if n < MAX_FAILS or jusqua <= maintenant:
+            return 0
+        return int(-(-(jusqua - maintenant) // 60))   # arrondi au-dessus : jamais « 0 min »
+
+    def controler(self, methode, chemin, ip, hote, entetes, conf, ressources, maintenant):
+        """Les contrôles de la conception, dans cet ordre. « entetes » se lit comme un
+        dictionnaire insensible à la casse ; « ressources » est une fonction sans argument
+        rendant {id: libellé} des ressources avec MAC, appelée seulement une fois la clé
+        reconnue : sans la clé, la porte ne dit rien de ce qui existe."""
+        with self._verrou:
+            self._purger(maintenant)
+        # 1. Hors du VPN : on ferme sans répondre, et rien n'est compté
+        try:
+            dans_vpn = ipaddress.ip_address(ip) in self.reseau
+        except ValueError:
+            dans_vpn = False
+        if not dans_vpn:
+            return 0, "", None
+        # 2. Host : l'adresse du Pi dans le VPN, avec ou sans le port. Bloque le « DNS
+        #    rebinding » d'une page web qui viserait la porte sous un autre nom.
+        #    Le port en nombre, comme porte_tick qui l'écoute : « 05182 » recopié à la main
+        #    dans web.conf écoute sur 5182, et c'est ce que le téléphone envoie.
+        hotes = {self.adresse}
+        try:
+            hotes.add(f"{self.adresse}:{int(conf.get('porte_reveil', ''))}")
+        except ValueError:
+            pass
+        if hote not in hotes:
+            return 404, "Adresse inconnue.", None
+        # 3. Les signes d'un navigateur : les applications de raccourcis n'en envoient pas
+        noms = [k.lower() for k in entetes.keys()]
+        if any(n in ("origin", "cookie") or n.startswith("sec-fetch-") for n in noms):
+            return 403, "Requête refusée : elle vient d'un navigateur.", None
+        # 4. L'adresse, puis la méthode : les deux applications partent en GET par défaut
+        m = REVEIL_RE.fullmatch(chemin or "")
+        if not m:
+            return 404, "Adresse inconnue.", None
+        if methode != "POST":
+            return 405, "Choisissez la méthode POST dans le raccourci.", None
+        rid = m.group(1)
+        # 5. Blocage en cours pour cette adresse
+        with self._verrou:
+            attente = self._attente(ip, maintenant)
+        if attente:
+            return 429, f"Trop d'essais : réessayez dans {attente} min.", None
+        # 6. Aucune clé : la porte ne devrait plus écouter, mais web.conf a pu changer entre-temps
+        stockee = conf.get("wake_key", "")
+        if not stockee:
+            return 403, "Le réveil par raccourci est désactivé : créez une clé dans l'onglet Serveur du panneau.", None
+        # 7. En-tête absent ou mal formé : une erreur de recopie, pas un essai. Rien n'est compté.
+        cle = bearer(entetes.get("Authorization"))
+        if cle is None:
+            return 401, "En-tête Authorization absent ou mal formé (attendu : Bearer <clé>).", None
+        # 8. L'essai est compté AVANT la vérification, sous le verrou, et le blocage revérifié
+        #    dans la même section : des requêtes parallèles ne contournent pas la limite.
+        with self._verrou:
+            attente = self._attente(ip, maintenant)
+            if not attente:
+                n = self.echecs.get(ip, (0, 0))[0] + 1
+                self.echecs[ip] = (n, maintenant + BLOCK_SECONDS)
+        if attente:
+            return 429, f"Trop d'essais : réessayez dans {attente} min.", None
+        if stockee.startswith("pbkdf2_sha256$"):
+            # Verrou PROPRE à la porte, pris avec un délai, jamais login_lock : le réveil ne
+            # doit pas pouvoir bloquer la connexion au panneau, ni l'inverse.
+            if not self._verrou_cle.acquire(timeout=3):
+                return 503, "Le Pi est occupé, réessayez dans un instant.", None
+            try:
+                bonne = cle_reveil_valide(cle, stockee)
+            finally:
+                self._verrou_cle.release()
+        else:
+            bonne = cle_reveil_valide(cle, stockee)
+        if not bonne:
+            time.sleep(self.pause)
+            return 401, "Clé de réveil incorrecte.", None
+        with self._verrou:
+            self.echecs.pop(ip, None)   # bonne clé : le compteur de cette adresse repart de zéro
+        # 9. Seulement maintenant, la ressource
+        res = ressources()
+        if rid not in res:
+            return 404, "Ressource inconnue ou sans adresse MAC.", None
+        # 10 et 11. Anti-rafale : un raccourci déclenché deux fois n'envoie pas deux réveils.
+        #    Vérifier ET réserver dans la même section : un second appui qui arrive pendant
+        #    que le premier « wg-pi wake » tourne encore trouve la réservation et s'arrête là.
+        #    Le gestionnaire envoie ; il n'appelle oublier_reveil que si l'envoi ÉCHOUE, pour
+        #    qu'un nouvel essai passe aussitôt.
+        with self._verrou:
+            dernier = self.derniers.get(rid)
+            if dernier is not None and maintenant - dernier < ANTI_RAFALE:
+                return 200, "Réveil déjà envoyé il y a quelques secondes.", None
+            self.derniers[rid] = maintenant
+        return 200, f"Paquet de réveil envoyé à {res[rid]}.", rid
+
+    def noter_reveil(self, rid, maintenant):
+        """Retient l'heure du réveil de cette ressource, pour l'anti-rafale (controler le fait
+        déjà quand il rend une ressource à réveiller)."""
+        with self._verrou:
+            self.derniers[rid] = maintenant
+
+    def oublier_reveil(self, rid):
+        """Lève la réservation de l'anti-rafale : l'envoi a échoué, un nouvel essai doit passer."""
+        with self._verrou:
+            self.derniers.pop(rid, None)
 
 
 def log(msg):
@@ -5909,7 +6719,23 @@ def same(a, b):
     return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
 
 
-def run_wgpi(*args, timeout=90, sans_appliquer=False):
+def compter_essai(ip, maintenant):
+    """Compte un essai de connexion de cette adresse et rend l'échéance du blocage en cours,
+    ou 0 s'il n'y en a pas — l'essai est alors compté. Pendant un blocage, il ne l'est pas.
+
+    Appelé AVANT toute vérification, sous le verrou : des requêtes envoyées en parallèle ne
+    peuvent pas contourner le blocage. Le même compteur sert à la connexion et au choix de
+    la clé de réveil : ce choix compare la clé aux mots de passe du panneau, et ne doit pas
+    devenir un moyen de les deviner sans limite."""
+    with lock:
+        fails, until = failures.get(ip, (0, 0))
+        if until <= maintenant:
+            fails += 1
+            failures[ip] = (0, maintenant + BLOCK_SECONDS) if fails >= MAX_FAILS else (fails, 0)
+    return until if until > maintenant else 0
+
+
+def run_wgpi(*args, timeout=90, sans_appliquer=False, entree=None):
     env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
            "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
     # Le panneau applique lui-même, UNE SEULE FOIS pour tout un lot : voir la docstring
@@ -5918,9 +6744,13 @@ def run_wgpi(*args, timeout=90, sans_appliquer=False):
     # secours était pris après que la règle était déjà en vigueur.
     if sans_appliquer:
         env["WGPI_SANS_APPLY"] = "1"
+    # Un secret (la clé de réveil choisie) passe par l'entrée standard : un argument se lit
+    # dans « ps » par n'importe quel compte du Pi. Sans entrée, /dev/null, comme toujours :
+    # une commande qui poserait une question échoue au lieu d'attendre.
+    flux = {"input": entree} if entree is not None else {"stdin": subprocess.DEVNULL}
     try:
-        return subprocess.run([WGPI, *args], stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, timeout=timeout, env=env)
+        return subprocess.run([WGPI, *args], capture_output=True,
+                              text=True, timeout=timeout, env=env, **flux)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args, 1, "", "wg-pi ne répond pas (délai dépassé).")
 
@@ -5958,6 +6788,57 @@ def load_base(force=False):
 def invalidate():
     with cache_lock:
         cache["data"] = None
+
+
+def etat_reveil():
+    """L'état des ressources réveillables (« wg-pi wake --etat ») : [{"id", "etat"}…].
+
+    Gardé ETAT_SECONDS : le panneau l'interroge toutes les quelques secondes, et chaque
+    relevé envoie des requêtes ARP sur le réseau de la maison. ETAT_SECONDS_SUIVI seulement
+    pendant les ETAT_SUIVI secondes qui suivent un réveil réussi, quand la page guette la
+    machine qui démarre. Une seule sonde à la fois (etat_lock) : les requêtes arrivées
+    pendant ce temps attendent son résultat au lieu d'en lancer une en même temps. L'âge
+    d'un relevé compte depuis le DÉBUT de sa sonde : compté depuis la fin, une sonde de 2 s
+    repoussait le relevé suivant à 5 s, et la page, qui revient toutes les 3 s pendant le
+    suivi, n'en voyait un nouveau qu'une fois sur deux. Deux sondes commencent donc
+    toujours à au moins cette durée d'écart, même si l'une dure plus longtemps qu'elle.
+    Lève RuntimeError si la commande échoue."""
+    with etat_lock:
+        with etat_court:
+            maintenant = time.monotonic()
+            duree = ETAT_SECONDS
+            if etat["reveil"] is not None and maintenant - etat["reveil"] < ETAT_SUIVI:
+                duree = ETAT_SECONDS_SUIVI
+            if etat["data"] is not None and maintenant - etat["time"] < duree:
+                return etat["data"]
+            generation = etat["generation"]
+        debut = time.monotonic()
+        r = run_wgpi("wake", "--etat", timeout=10)
+        if r.returncode != 0:
+            raise RuntimeError(message_erreur(r))
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            data = None
+        if not isinstance(data, list):
+            raise RuntimeError("État du réveil illisible.")
+        with etat_court:
+            # Un réveil arrivé PENDANT la sonde : ce relevé date d'avant lui. On le rend à
+            # qui l'a demandé, mais on ne le garde pas : le suivant sondera à nouveau.
+            if etat["generation"] == generation:
+                etat["data"], etat["time"] = data, debut
+        return data
+
+
+def invalider_etat():
+    """Oublie l'état du réveil, après un réveil réussi, et ouvre la période de suivi (cache
+    court). Ne prend que le verrou court : la réponse au réveil n'attend JAMAIS une sonde en
+    cours, et la génération incrémentée empêche cette sonde, commencée avant, d'écrire son
+    résultat."""
+    with etat_court:
+        etat["generation"] += 1
+        etat["data"] = None
+        etat["reveil"] = time.monotonic()
 
 
 def wg_live():
@@ -6076,11 +6957,11 @@ TRADEMARK = ('« WireGuard » et le logo « WireGuard » sont des marques dépos
 DARK = ("--bg:#0d0f12;--card:#16191e;--soft:#1d2127;--text:#e7e9ec;--muted:#98a2b3;--line:#282d35;"
         "--accent:#e5484d;--accent-2:#f05b60;--accent-soft:#2d1618;--on-accent:#16191e;--ok:#3ccb7f;--ok-soft:#10291c;--bad:#f97066;--bad-soft:#2c1412;"
         "--g1:#60a5fa;--g2:#34d399;--g3:#fbbf24;--g4:#a78bfa;--g5:#22d3ee;--g6:#f472b6;"
-        "--shadow:none")
+        "--warn:#fb923c;--shadow:none")
 CSS = """
 :root{--bg:#f3f4f6;--card:#fff;--soft:#f7f8fa;--text:#14171a;--muted:#667085;--line:#e5e7eb;
 --accent:#88171a;--accent-2:#6f1215;--on-accent:#fff;--accent-soft:#f7e9e9;--ok:#12a150;--ok-soft:#e8f7ee;--bad:#d92d20;--bad-soft:#fdeeec;
---g1:#2563eb;--g2:#059669;--g3:#b45309;--g4:#7c3aed;--g5:#0e7490;--g6:#be185d;
+--g1:#2563eb;--g2:#059669;--g3:#b45309;--g4:#7c3aed;--g5:#0e7490;--g6:#be185d;--warn:#c2410c;
 --shadow:0 1px 2px rgba(16,24,40,.05),0 2px 8px rgba(16,24,40,.06);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 :root[data-theme=dark]{%DARK%}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]){%DARK%}}
@@ -6236,6 +7117,37 @@ border-radius:12px;background:var(--soft)}
 .tile+.tile{margin-top:8px}.tile b{font-size:14px}
 .tile .push,.regle .push{margin-left:auto;display:flex;flex-wrap:wrap;gap:8px}
 .tile .sub{color:var(--muted);font-size:12.5px}
+/* Reveil a distance : la carte de la page principale, les tuiles de ressources et le bloc
+   de la cle dans l onglet Serveur. Le voyant : plein vert allume, plein gris eteint, plein
+   orange quand une autre machine repond a l adresse, simple contour tant que l etat est
+   inconnu. Le texte de l etat passe a la ligne, jamais le bouton : sur un telephone, la
+   ligne garde son bouton visible a droite. */
+.reveil{padding:12px 16px;margin-bottom:14px}
+.reveil h2{margin:0 0 2px;font-size:15px}
+.reveil-l{display:flex;align-items:center;gap:10px;padding:8px 0}
+.reveil-l+.reveil-l{border-top:1px solid var(--line)}
+.reveil-l .btn{flex:none}
+.reveil-info{flex:1 1 auto;min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 14px}
+.reveil-info b{font-size:14px}
+.reveil-etat{color:var(--muted);font-size:12.5px}
+.reveil-etat[data-etat=allume]{color:var(--ok);font-weight:600}
+.reveil-etat[data-etat=autre]{color:var(--warn);font-weight:600}
+.voyant{display:inline-block;width:11px;height:11px;border-radius:50%;flex:none;
+border:2px solid var(--muted);background:transparent}
+.voyant[data-etat=allume]{background:var(--ok);border-color:var(--ok)}
+.voyant[data-etat=eteint]{background:var(--muted);border-color:var(--muted)}
+.voyant[data-etat=autre]{background:var(--warn);border-color:var(--warn)}
+#srv-reveil{border-top:1px solid var(--line)}
+#srv-reveil .acc-note{margin:0 0 10px}
+.reveil-statut{margin:0 0 8px}
+.reveil-url{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:6px 0}
+.reveil-url code,.reveil-secret{overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}
+.reveil-secret{font-size:14px;padding:4px 8px}
+.reveil-pas{margin-top:8px}
+.reveil-pas summary{cursor:pointer;font-weight:600;color:var(--accent)}
+pre.reveil-texte{white-space:pre-wrap;overflow-wrap:anywhere;font-family:var(--mono);font-size:12px;
+background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:8px 0 0}
+.reveil-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .chips{display:flex;flex-wrap:wrap;gap:6px}
 .chip{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:600;padding:2px 4px 2px 9px;
 border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--muted)}
@@ -6529,6 +7441,8 @@ APP_JS = r"""
     state = d;
     renderRedemarrage();
     renderServer();
+    renderReveil();
+    renderCleReveil();
     renderList();
     renderAcces();
     renderGroupes();
@@ -6536,6 +7450,8 @@ APP_JS = r"""
     renderConfirmation();
     majBascule();
     renderMap();
+    /* Après les rendus : la liste des ressources réveillables vient de ce relevé. */
+    majEtatReveil(horloge());
   }
 
 
@@ -7025,7 +7941,8 @@ APP_JS = r"""
      regles: [{proto: "tcp", ports: "3389,5900", libelle: "Bureau à distance"}]},
     {cle: "domotique", titre: "Home Assistant", aide: "Sur une machine de la maison : les services du Pi sont déjà joignables",
      regles: [{proto: "tcp", ports: "8123", libelle: "Home Assistant"}]},
-    {cle: "reveil", titre: "Réveil à distance", aide: "Wake-on-LAN. La ressource visée doit porter une adresse MAC",
+    {cle: "reveil", titre: "Réveil à distance",
+     aide: "Wake-on-LAN envoyé par une application du téléphone (Moonlight…). Inutile pour le bouton « Réveiller » du panneau, qui part du Pi lui-même",
      regles: [{proto: "udp", ports: "9", libelle: "Réveil (Wake-on-LAN)"}]}
   ];
 
@@ -7053,6 +7970,25 @@ APP_JS = r"""
     }
     return m.regles.length;
   }
+
+  /* ---- Réveil à distance : état du module ----
+     Déclaré AVANT la couture de test, qui exporte ces deux objets par valeur : déclarés
+     plus bas, ils vaudraient encore undefined au moment de l export. Pour la même raison
+     « etatsReveil » est modifié en place et jamais réaffecté. Object.create(null) : une
+     ressource nommée « constructor » ne doit pas lire une fonction héritée. */
+  var ETAT_REVEIL_TEXTE = {
+    allume: "allumé",
+    eteint: "éteint",
+    autre: "une autre machine répond à cette adresse : vérifiez la MAC ou réservez l'adresse dans la box",
+    inconnu: "état inconnu"
+  };
+  var etatsReveil = Object.create(null);
+  /* L horloge du module, consultée PARTOUT — clic, rythme rapide, interrogation : les tests
+     la remplacent, et une seule lecture de Date.now() oubliée ailleurs les rendrait faux. */
+  var horloge = Date.now;
+  var dernierEtatReveil = -Infinity, etatReveilEnVol = false;
+  var rapideJusqua = -Infinity, rapideId = null;
+  var REVEIL_PAS = 15000, REVEIL_PAS_RAPIDE = 3000, REVEIL_DUREE_RAPIDE = 120000;
 
   if (typeof module !== "undefined" && module.exports) {
     module.exports = {
@@ -7083,6 +8019,16 @@ APP_JS = r"""
       fluxTexte: fluxTexte,
       humanRate: humanRate,
       mapTier: mapTier,
+      renderReveil: renderReveil,
+      renderCleReveil: renderCleReveil,
+      reveillables: reveillables,
+      appliquerEtats: appliquerEtats,
+      boutonReveil: boutonReveil,
+      majEtatReveil: majEtatReveil,
+      instructionsRaccourci: instructionsRaccourci,
+      setHorloge: setHorloge,
+      ETAT_REVEIL_TEXTE: ETAT_REVEIL_TEXTE,
+      etatsReveil: etatsReveil,
       setState: function (d) { state = d; },
       mapReset: function () { mapFocus = null; },
       mapClick: function (node) { onMapClick({target: node}); },
@@ -7690,11 +8636,22 @@ APP_JS = r"""
       tete.append(el("b", null, r.libelle),
                   el("div", "sub mono", r.cible + " · " + r.id + (r.mac ? " · réveil " + r.mac : "")));
       var fin = el("div", "push");
+      /* Une ressource avec MAC est réveillable : voyant, état et bouton « Réveiller », comme
+         sur la carte de la page principale. L état n entre PAS dans la signature plus
+         haut : il change toutes les quinze secondes, et reconstruire la liste à chaque fois
+         volerait le clic. peindreVoyants le pose en place, ici et à chaque relevé. */
+      if (r.mac) {
+        tuile.setAttribute("data-reveil-id", r.id);
+        tuile.append(voyantReveil());
+        tete.append(texteEtatReveil("div"));
+        fin.append(boutonReveil(r));
+      }
       fin.append(boutonTexte("Modifier", "ghost", function () { ouvrirNouvelleRessource(r); }),
                  boutonTexte("Supprimer", "ghost danger", function () { ouvrirSupprRessource(r); }));
       tuile.append(tete, fin);
       rbox.append(tuile);
     });
+    peindreVoyants();
   }
 
   function renderRegles() {
@@ -7718,6 +8675,329 @@ APP_JS = r"""
       l.append(fin);
       box.append(l);
     });
+  }
+
+  /* ---- Réveil à distance ---- */
+  /* Le panneau n envoie rien lui-même : « Réveiller » poste /api/reveil/<id>, qui lance
+     « wg-pi wake ». Les voyants viennent de « wg-pi wake --etat », par /api/etat-reveil.
+     Les éléments sont MARQUÉS par « data-reveil-id », et retrouvés par cette marque : la
+     carte et les tuiles se reconstruisent rarement, les voyants changent souvent. */
+  function setHorloge(fn) { horloge = typeof fn === "function" ? fn : Date.now; }
+
+  /* Les ressources qui portent une MAC. Jamais d exception : un relevé sans vue d accès —
+     installation ancienne, réponse tronquée — donne une liste vide, et la carte se cache. */
+  function reveillables() {
+    var res = acces().ressources;
+    if (!Array.isArray(res)) { return []; }
+    return res.filter(function (r) { return r && r.id && r.mac; }).map(function (r) {
+      return {id: r.id, libelle: r.libelle || r.id, cible: r.cible || "", mac: r.mac};
+    });
+  }
+  /* Un état que le panneau ne connaît pas — ou une clé héritée comme « constructor » —
+     devient « inconnu », jamais un texte vide ni une fonction affichée. */
+  function etatValide(e) {
+    return typeof e === "string" && Object.prototype.hasOwnProperty.call(ETAT_REVEIL_TEXTE, e) ? e : "inconnu";
+  }
+  function voyantReveil() {
+    var v = el("span", "voyant");
+    v.setAttribute("data-voyant", "");
+    v.setAttribute("role", "img");
+    return v;
+  }
+  function texteEtatReveil(balise) {
+    var t = el(balise, "reveil-etat");
+    t.setAttribute("data-etat-texte", "");
+    return t;
+  }
+  /* Pose l état connu sur chaque voyant de la carte et des tuiles, EN PLACE : rien n est
+     reconstruit, donc le bouton visé et sa garde anti-double-envoi restent les mêmes. */
+  function peindreVoyants() {
+    ["reveil-list", "res-list"].forEach(function (boite) {
+      var b = $(boite);
+      if (!b) { return; }
+      b.querySelectorAll("[data-reveil-id]").forEach(function (m) {
+        var etat = etatValide(etatsReveil[m.getAttribute("data-reveil-id")]), mot = ETAT_REVEIL_TEXTE[etat];
+        m.querySelectorAll("[data-voyant]").forEach(function (v) {
+          v.setAttribute("data-etat", etat);
+          v.setAttribute("aria-label", mot);
+          v.title = mot;
+        });
+        m.querySelectorAll("[data-etat-texte]").forEach(function (t) {
+          t.setAttribute("data-etat", etat);
+          if (t.textContent !== mot) { t.textContent = mot; }
+        });
+      });
+    });
+  }
+  function appliquerEtats(liste) {
+    (Array.isArray(liste) ? liste : []).forEach(function (x) {
+      if (x && typeof x.id === "string") { etatsReveil[x.id] = etatValide(x.etat); }
+    });
+    /* La machine réveillée répond : le rythme rapide n a plus d objet. */
+    if (rapideId !== null && etatsReveil[rapideId] === "allume") {
+      rapideJusqua = -Infinity;
+      rapideId = null;
+    }
+    peindreVoyants();
+  }
+
+  /* PAS de « data-admin », donc pas boutonTexte : le compte de consultation peut réveiller,
+     le garde du serveur le lui permet expressément. */
+  function boutonReveil(r) {
+    var nom = r.libelle || r.id, b = el("button", "btn ghost", "Réveiller");
+    b.type = "button";
+    b.setAttribute("aria-label", "Réveiller " + nom);
+    b.addEventListener("click", function () {
+      envoiUnique(b, function () {
+        return api("POST", "/api/reveil/" + encodeURIComponent(r.id), {}).then(function () {
+          toast("Paquet de réveil envoyé à " + nom);
+          /* La machine met quelques secondes à démarrer : on regarde plus souvent, pendant
+             deux minutes ou jusqu à ce qu elle réponde. */
+          rapideJusqua = horloge() + REVEIL_DUREE_RAPIDE;
+          rapideId = r.id;
+        });
+      });
+    });
+    return b;
+  }
+
+  /* Carte de la page principale : une ligne par ressource réveillable, cachée s il n y en
+     a aucune. Ne reconstruit que si la LISTE change ; l état, lui, est peint en place. */
+  function renderReveil() {
+    var carte = $("reveil-card"), box = $("reveil-list");
+    if (!carte || !box) { return; }
+    var liste = reveillables();
+    if (inchange("reveil", JSON.stringify(liste))) { return; }
+    box.textContent = "";
+    carte.hidden = !liste.length;
+    liste.forEach(function (r) {
+      var l = el("div", "reveil-l"), info = el("div", "reveil-info");
+      l.setAttribute("data-reveil-id", r.id);
+      info.append(el("b", null, r.libelle), el("span", "mono", r.cible), texteEtatReveil("span"));
+      l.append(voyantReveil(), info, boutonReveil(r));
+      box.append(l);
+    });
+    peindreVoyants();
+  }
+
+  /* Appelée à chaque relevé. Une seule requête à la fois, rien si l onglet est caché ou si
+     rien n est réveillable ; toutes les 15 s, toutes les 3 s pendant le rythme rapide. */
+  function majEtatReveil(maintenant) {
+    if (document.hidden || etatReveilEnVol || !reveillables().length) { return; }
+    var pas = maintenant < rapideJusqua ? REVEIL_PAS_RAPIDE : REVEIL_PAS;
+    var ecart = maintenant - dernierEtatReveil;
+    /* Un écart NÉGATIF — horloge du navigateur reculée — relance l interrogation, au lieu de
+       la geler pendant toute la durée du recul. */
+    if (ecart >= 0 && ecart < pas) { return; }
+    etatReveilEnVol = true;
+    dernierEtatReveil = maintenant;
+    api("GET", "/api/etat-reveil").then(function (liste) {
+      appliquerEtats(liste);
+    }).catch(function (x) {
+      if (x && x.message === "session") { return; }
+      /* Sonde impossible : un voyant resté « allumé » affirmerait ce qu on ne sait plus. */
+      reveillables().forEach(function (r) { etatsReveil[r.id] = "inconnu"; });
+      peindreVoyants();
+    }).then(function () { etatReveilEnVol = false; });
+  }
+
+  /* ---- Clé de réveil (onglet Serveur) ---- */
+  var SAUT_LIGNE = String.fromCharCode(10);
+  function urlReveil(adresse, port, id) {
+    return "http://" + adresse + ":" + port + "/api/v1/reveil/" + id;
+  }
+  /* La marche à suivre sur le téléphone. Sans clé — dans l onglet Serveur, où la clé n est
+     jamais montrée — une place marquée pour elle. */
+  function instructionsRaccourci(adresse, port, id, cle) {
+    var url = urlReveil(adresse, port, id), k = cle || "<votre clé>";
+    return [
+      "Adresse de réveil : " + url,
+      "",
+      "iPhone ou iPad (app Raccourcis) :",
+      "1. Action « Régler le VPN → Connecter », sur le tunnel wg-pi.",
+      "2. Action « Obtenir le contenu de l'URL » : " + url + ", méthode POST, en-tête Authorization = Bearer " + k,
+      "3. Action « Afficher la notification » avec le résultat.",
+      "",
+      "Android (app HTTP Shortcuts) :",
+      "1. Créez le raccourci en important cette commande cURL :",
+      '   curl -X POST -H "Authorization: Bearer ' + k + '" ' + url,
+      "2. Affichez la réponse en notification.",
+      "3. Activez le « VPN permanent » pour WireGuard (Paramètres › Réseau › VPN), ou touchez la tuile WireGuard avant le raccourci.",
+      "4. Sur Android 17 et plus, acceptez l'accès au réseau local (ou activez-le dans HTTP Shortcuts › Dépannage).",
+      "",
+      "À la maison : le VPN reste nécessaire. Sans lui, réveillez la machine depuis la carte « Réveil à distance » du panneau, ou avec Moonlight en Wi-Fi.",
+      "",
+      "Attention : un raccourci synchronisé par iCloud ou partagé emporte la clé avec lui. Ne la mettez jamais dans un QR code ni dans un lien d'import."
+    ].join(SAUT_LIGNE);
+  }
+  function copier(texte, message) {
+    if (!navigator.clipboard) { toast("Copie impossible ici : sélectionnez le texte à la main.", true); return; }
+    navigator.clipboard.writeText(texte).then(function () { toast(message); },
+      function () { toast("Copie impossible : sélectionnez le texte à la main.", true); });
+  }
+  /* Le compte de consultation « voit seulement si une clé existe » : la porte, les
+     adresses, la marche à suivre et les boutons sont réservés à l administrateur. */
+  function reserve(e) { e.setAttribute("data-admin", ""); return e; }
+
+  function renderCleReveil() {
+    var box = $("reveil-cle");
+    if (!box) { return; }
+    var rv = (state && state.reveil) || {}, liste = reveillables();
+    var cle = rv.cle === true, port = rv.port, adresse = rv.adresse || "";
+    /* Reconstruit au changement seulement : sinon la marche à suivre dépliée se replierait
+       toutes les deux secondes, et « Générer une clé » perdrait sa garde d envoi. */
+    if (inchange("cle-reveil", JSON.stringify([cle, port, adresse, liste]))) { return; }
+    box.textContent = "";
+    var statut = el("p", "reveil-statut");
+    if (!cle) {
+      statut.append(el("span", null, "Aucune clé : le réveil par raccourci est désactivé."));
+    } else {
+      statut.append(el("b", null, "Clé créée"));
+      if (port && adresse) { statut.append(reserve(el("span", null, " — porte " + adresse + ":" + port))); }
+    }
+    box.append(statut);
+    if (cle && port && adresse) {
+      liste.forEach(function (r) {
+        var url = urlReveil(adresse, port, r.id), l = reserve(el("div", "reveil-url"));
+        /* Marqué lui aussi, et pas seulement par sa ligne : déplacé un jour hors d elle, il
+           resterait masqué pour la consultation. */
+        var copie = reserve(iconBtn("copy", "Copier l'adresse de " + r.libelle));
+        copie.addEventListener("click", function () { copier(url, "Adresse copiée"); });
+        l.append(el("b", null, r.libelle), el("code", null, url), copie);
+        box.append(l);
+      });
+      if (liste.length) {
+        var pas = reserve(el("details", "reveil-pas"));
+        pas.append(el("summary", null, "Marche à suivre sur le téléphone"),
+                   el("pre", "reveil-texte", instructionsRaccourci(adresse, port, liste[0].id, "")));
+        if (liste.length > 1) {
+          pas.append(el("p", "hint", "Pour une autre machine, prenez son adresse ci-dessus : seule la fin change."));
+        }
+        box.append(pas);
+      } else {
+        box.append(reserve(el("p", "hint", "Aucune ressource n'a d'adresse MAC : renseignez-en une dans "
+          + "Groupes › Ressources pour obtenir son adresse de réveil.")));
+      }
+    } else if (cle) {
+      box.append(reserve(el("p", "hint", "La porte du raccourci n'a pas de port : générez ou choisissez "
+        + "de nouveau une clé pour la rouvrir.")));
+    }
+    var barre = reserve(el("div", "reveil-actions"));
+    barre.append(boutonTexte("Générer une clé", cle ? "ghost" : "primary", genererCleReveil),
+                 boutonTexte("Choisir ma clé", "ghost", function () { ouvrirChoixCle(); }));
+    if (cle) { barre.append(boutonTexte("Supprimer la clé", "ghost danger", function () { ouvrirSupprCle(); })); }
+    box.append(barre);
+  }
+
+  /* Commun aux deux fenêtres qui remplacent une clé en place. */
+  var AVERTISSEMENT_CLE = "Les raccourcis déjà installés cesseront de fonctionner jusqu'à leur mise à jour.";
+  function genererCleReveil(bouton) {
+    function apresGeneration(d) {
+      montrerCleReveil(d || {});
+      poll();
+    }
+    /* Une clé existe : en générer une autre révoque celle que chaque raccourci du téléphone
+       utilise. On demande donc confirmation AVANT tout envoi. L état est lu au clic, et non
+       au rendu du bouton : c est celui que le serveur s apprête à remplacer. */
+    if (state && state.reveil && state.reveil.cle === true) {
+      confirmer("Remplacer la clé de réveil ?", AVERTISSEMENT_CLE, "Remplacer la clé",
+                "/api/cle-reveil/generer", "Clé de réveil remplacée", {}, apresGeneration);
+      return;
+    }
+    envoiUnique(bouton, function () {
+      return api("POST", "/api/cle-reveil/generer", {}).then(apresGeneration);
+    });
+  }
+  /* La SEULE fois où la clé générée est visible : le Pi n en garde que l empreinte, et elle
+     n est copiée ni dans l état, ni dans le stockage du navigateur, ni ailleurs dans la page.
+     Aucune garde « isConnected » ici, à la différence des autres fenêtres : si autre chose
+     a été ouvert entre-temps, le remplacer vaut mieux que perdre la clé pour de bon. */
+  function montrerCleReveil(d) {
+    var cle = String(d.cle || ""), rv = (state && state.reveil) || {}, liste = reveillables();
+    var adresse = d.adresse || rv.adresse || "", port = d.port || rv.port || "";
+    openDialog("Clé de réveil", function (b) {
+      var zone = el("div");
+      zone.setAttribute("data-secret", "");
+      zone.append(el("div", "note ok", "Clé créée. Copiez-la maintenant : elle ne sera plus jamais affichée."));
+      var l = el("div", "reveil-url"), copie = el("button", "btn ghost", "Copier la clé");
+      copie.type = "button";
+      copie.addEventListener("click", function () { copier(cle, "Clé copiée"); });
+      l.append(el("code", "reveil-secret", cle), copie);
+      zone.append(l, el("pre", "reveil-texte",
+        instructionsRaccourci(adresse, port, liste.length ? liste[0].id : "<ressource>", cle)));
+      if (!liste.length) {
+        zone.append(el("p", "hint", "Renseignez d'abord l'adresse MAC d'une ressource (Groupes › Ressources) : "
+          + "<ressource> est son nom court."));
+      } else if (liste.length > 1) {
+        zone.append(el("p", "hint", "Pour une autre machine, seule la fin de l'adresse change : son nom court."));
+      }
+      var barre = el("div", "dlg-actions"), fermer = el("button", "btn primary", "Fermer");
+      fermer.type = "button";
+      fermer.addEventListener("click", function () {
+        dbody.textContent = "";
+        closeDialog();
+      });
+      barre.append(fermer);
+      zone.append(barre);
+      b.append(zone);
+    });
+    dlg.addEventListener("close", oublierCleALaFermeture);
+  }
+  /* Fermée autrement — la croix, Échap, un clic sur le fond — la fenêtre garderait la clé
+     dans la page jusqu à la prochaine ouverture. On la vide donc aussi à la fermeture, si
+     c est encore elle qui est affichée. */
+  function oublierCleALaFermeture() {
+    dlg.removeEventListener("close", oublierCleALaFermeture);
+    if (dbody.querySelectorAll("[data-secret]").length) { dbody.textContent = ""; }
+  }
+
+  /* La clé choisie est jugée par le serveur, qui rend son refus en français : le panneau
+     le montre tel quel. Le champ ne filtre aucun caractère, il borne seulement la longueur. */
+  function ouvrirChoixCle() {
+    var remplace = !!(state && state.reveil && state.reveil.cle === true), saisie = null;
+    openDialog("Choisir ma clé", function (b) {
+      var f = el("form", "form"), lab = el("label", "field", "Clé de réveil"), inp = el("input");
+      /* Comme la clé générée : vidée à la fermeture (Annuler, Échap, la croix, le fond),
+         même après un refus du serveur, pour ne pas rester dans la page. */
+      f.setAttribute("data-secret", "");
+      saisie = inp;
+      lab.htmlFor = "cle-choisie";
+      inp.id = "cle-choisie"; inp.type = "password"; inp.required = true;
+      inp.minLength = 12; inp.maxLength = 128;
+      inp.autocomplete = "new-password"; inp.spellcheck = false; inp.setAttribute("autocapitalize", "off");
+      var err = errorBox(), act = actionsBar("Annuler", "Enregistrer la clé", "primary");
+      f.append(lab, inp,
+               el("div", "hint", (remplace ? "Elle remplacera la clé actuelle. " + AVERTISSEMENT_CLE + " " : "")
+                 + "12 à 128 caractères, sans espace ni accent. Prenez-la différente de vos "
+                 + "mots de passe du panneau : elle sera recopiée en clair dans le téléphone. "
+                 + "Une clé générée reste le choix le plus sûr."),
+               err, act.bar);
+      f.addEventListener("submit", function (e) {
+        e.preventDefault();
+        if (act.ok.disabled) { return; }
+        act.ok.disabled = true; err.hidden = true;
+        api("POST", "/api/cle-reveil/choisir", {cle: inp.value}).then(function () {
+          inp.value = "";
+          if (f.isConnected) { closeDialog(); }
+          toast("Clé de réveil enregistrée");
+          poll();
+        }).catch(function (x) { showError(f, err, act.ok, x); });
+      });
+      b.append(f);
+      setTimeout(function () { inp.focus(); }, 30);
+    });
+    function oublierSaisie() {
+      dlg.removeEventListener("close", oublierSaisie);
+      if (saisie) { saisie.value = ""; }
+      oublierCleALaFermeture();
+    }
+    dlg.addEventListener("close", oublierSaisie);
+  }
+  function ouvrirSupprCle() {
+    confirmer("Supprimer la clé de réveil ?",
+              "Les raccourcis du téléphone cesseront de fonctionner et la porte du raccourci se "
+              + "refermera. Le bouton « Réveiller » du panneau, lui, continue de marcher.",
+              "Supprimer la clé", "/api/cle-reveil/supprimer", "Clé de réveil supprimée");
   }
 
   /* ---- Fenêtres de création ---- */
@@ -8089,7 +9369,9 @@ APP_JS = r"""
   /* « corps » n'est pas facultatif par confort : /api/filtrage EXIGE une action, et
      l'oublier faisait répondre 400 « Action inconnue. » au bouton « Couper le filtrage »
      — le seul moyen, depuis le navigateur, de défaire un cloisonnement qui vous enferme. */
-  function confirmer(titre, texte, bouton, url, message, corps) {
+  /* « suite », facultative, remplace la fermeture et apresEcriture quand la réponse doit
+     être MONTRÉE : la clé de réveil générée n est visible qu une fois, dans sa fenêtre. */
+  function confirmer(titre, texte, bouton, url, message, corps, suite) {
     openDialog(titre, function (b) {
       var f = el("form", "form"), err = errorBox(), act = actionsBar("Annuler", bouton, "danger");
       f.append(el("p", null, texte), err, act.bar);
@@ -8098,6 +9380,7 @@ APP_JS = r"""
         if (act.ok.disabled) { return; }
         act.ok.disabled = true; err.hidden = true;
         api("POST", url, corps || {}).then(function (d) {
+          if (suite) { suite(d); return; }
           if (f.isConnected) { closeDialog(); }
           apresEcriture(d, message);
         }).catch(function (x) { showError(f, err, act.ok, x); });
@@ -8394,7 +9677,7 @@ def app_page(sess):
 <main class="wrap">
 <div class="alert" id="alert" role="alert" hidden></div>
 <div class="alert" id="reboot-note" role="status" hidden></div>
-<p class="ro-note">Compte de consultation : vous pouvez tout voir, mais rien modifier. Les configurations et les QR codes ne sont pas téléchargeables, car ils contiennent la clé privée de l'appareil.</p>
+<p class="ro-note">Compte de consultation : vous pouvez tout voir et réveiller une machine, mais rien modifier. Les configurations et les QR codes ne sont pas téléchargeables, car ils contiennent la clé privée de l'appareil.</p>
 <section class="card server" aria-label="Serveur">
 <div class="srv-main">
 <span class="pill ok" id="srv-state">Chargement…</span>
@@ -8403,6 +9686,10 @@ def app_page(sess):
 <div class="kv"><span>Connectés</span><b id="srv-online">…</b></div>
 <span class="pill push" id="srv-filtre" hidden>…</span>
 </div></section>
+<section class="card reveil" id="reveil-card" aria-label="Réveil à distance" hidden>
+<h2>Réveil à distance</h2>
+<div id="reveil-list"></div>
+</section>
 <nav class="tabs" id="tabs" role="tablist" aria-label="Sections du panneau">
 <button type="button" role="tab" id="t-app" aria-controls="p-app" aria-selected="true">Appareils<span class="tcount" id="count"></span></button>
 <button type="button" role="tab" id="t-grp" aria-controls="p-grp" aria-selected="false" tabindex="-1">Groupes<span class="tcount" id="c-grp"></span></button>
@@ -8462,6 +9749,11 @@ def app_page(sess):
 <div class="kv"><span>Réseau de la maison</span><b class="mono" id="d-lan"></b></div>
 <div class="kv"><span>Mode par défaut</span><b id="d-mode"></b></div>
 <div class="kv"><span>Version</span><b id="d-version"></b></div>
+</div>
+<div class="secbox" id="srv-reveil">
+<div class="sec-head"><h3>Réveil depuis le téléphone</h3></div>
+<p class="acc-note" data-admin>Un raccourci sur le téléphone réveille une machine de la maison d'une seule touche, à travers le VPN. Sa clé ne sert qu'à cela : elle ne permet ni de se connecter au panneau, ni de rien modifier.</p>
+<div id="reveil-cle"></div>
 </div></section>
 </main>
 <footer>Accessible uniquement depuis le réseau de la maison et le VPN · wg-pi {esc(VERSION)}<div class="tm">{TRADEMARK}</div></footer>
@@ -8580,8 +9872,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send(200, app_page(sess))
         if path == "/api/state":
             try:
-                return self.send_json(200, get_state())
+                d = get_state()
             except Exception as e:  # état illisible : on le signale à la page plutôt que de planter
+                return self.send_json(500, {"error": str(e)})
+            # La clé de réveil existe-t-elle, et sur quel port ouvre-t-elle la porte ? Ajouté
+            # ICI, sur la copie rendue, et non dans get_state : web.conf est relu à chaque
+            # relevé, pour que la carte change dès que la clé est créée ou supprimée. Ni la
+            # clé ni son empreinte ne sortent d'ici : seulement « il y en a une ».
+            conf = read_conf()
+            porte = conf.get("porte_reveil", "")
+            port = int(porte) if re.fullmatch(r"[0-9]{1,5}", porte) else 0
+            d["reveil"] = {"cle": bool(conf.get("wake_key")),
+                           "port": port if 0 < port <= 65535 else None,
+                           "adresse": VPN_ADDR}
+            return self.send_json(200, d)
+        # État des ressources réveillables, pour les deux rôles. Volontairement HORS de
+        # /api/reveil/ : tout ce qui vit sous ce préfixe est permis en POST au compte de
+        # consultation.
+        if path == "/api/etat-reveil":
+            try:
+                return self.send_json(200, etat_reveil())
+            except Exception as e:  # sonde impossible : la page garde ses voyants gris
                 return self.send_json(500, {"error": str(e)})
         # Relevé des mises à jour. Route SÉPARÉE de /api/state, qui est interrogé en boucle :
         # le relevé n'est lu qu'à l'ouverture de la fenêtre, et le CLI le met lui-même en
@@ -8656,7 +9967,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # tous les POST franchissent cette ligne. Elle couvre donc les routes actuelles ET
         # toutes celles à venir, sans qu'il faille y penser. Ne JAMAIS disséminer de
         # vérification par route : c'est ainsi qu'on finit par en oublier une.
-        if sess.get("role") != "admin" and path != "/api/logout":
+        # Le compte de consultation n'a droit qu'à une liste blanche EXACTE (LECTURE_PERMIS,
+        # en correspondance complète) : se déconnecter, et réveiller une ressource — un
+        # paquet de réveil ne modifie aucune configuration. Tout le reste lui est refusé ici,
+        # y compris la gestion de la clé de réveil.
+        if sess.get("role") != "admin" and not permis_en_lecture(path):
             return self.send_json(403, {"error": "Compte de consultation : modification impossible."})
         try:
             body = json.loads(raw) if raw else {}
@@ -8669,6 +9984,79 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 sessions.pop(sess["token"], None)
             return self.send_json(200, {"ok": True},
                                   {"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0"})
+
+        # ---- Réveil à distance ----
+        # Réveiller : la seule route du panneau sous /api/reveil/, permise aux deux rôles par
+        # le garde unique. L'identifiant suit ACCES_ID_RE (jamais de « - » en tête) et passe
+        # APRÈS les options : la commande wake le contrôle elle-même.
+        m = re.fullmatch(r"/api/reveil/([A-Za-z0-9_][A-Za-z0-9_-]{0,14})", path)
+        if m:
+            rid = m.group(1)
+            r = run_wgpi("wake", "--origine=panneau", rid, timeout=20)
+            if r.returncode != 0:
+                return self.send_json(400, {"error": message_erreur(r)})
+            # Le verrou court seulement : cette réponse n'attend jamais une sonde en cours
+            invalider_etat()
+            log(f"{self.client_address[0]} : réveil de « {rid} » envoyé ({sess.get('role')})")
+            return self.send_json(200, {"ok": True})
+        # Gestion de la clé de réveil : administrateur seulement, par le garde unique (ces
+        # routes sont hors de /api/reveil/, donc hors de la liste blanche de la consultation).
+        # La clé n'est JAMAIS passée à log(), ni en argument d'une commande.
+        if path == "/api/cle-reveil/generer":
+            r = run_wgpi("web", "cle-reveil", "--json")
+            if r.returncode != 0:
+                return self.send_json(400, {"error": message_erreur(r)})
+            try:
+                d = json.loads(r.stdout)
+            except ValueError:
+                d = None
+            if not isinstance(d, dict):
+                return self.send_json(500, {"error": "Réponse illisible de wg-pi : la clé a peut-être changé, "
+                                                     "générez-en une autre."})
+            log(f"{self.client_address[0]} : clé de réveil générée")
+            # La seule fois où cette clé est montrée : le panneau l'affiche avec « Copier »
+            return self.send_json(200, d)
+        if path == "/api/cle-reveil/choisir":
+            cle = body.get("cle")
+            if not isinstance(cle, str):
+                cle = ""
+            # Les règles du CLI, vérifiées ici AVANT tout appel : une clé refusée pour sa
+            # forme ne coûte ni un processus ni un essai de connexion.
+            if not 12 <= len(cle) <= 128:
+                return self.send_json(400, {"error": "La clé doit faire de 12 à 128 caractères."})
+            # ASCII imprimable sans espace (33 à 126) : la porte refuse une clé avec une espace,
+            # et http.server lit les en-têtes en latin-1 — une clé accentuée n'ouvrirait jamais.
+            if not all(33 <= ord(c) <= 126 for c in cle):
+                return self.send_json(400, {"error": "La clé ne doit contenir que des lettres, chiffres et "
+                                                     "symboles, sans espace ni accent."})
+            # Le CLI compare la clé aux mots de passe du panneau : le code 3 dit « c'en est
+            # un », le code 0 « ce n'en est pas un ». Sans limite, ce serait un moyen de les
+            # deviner. Chaque choix qui passe le contrôle de forme coûte donc un essai, compté
+            # AVANT l'appel sur le compteur de la connexion, et RIEN sur cette route ne le
+            # rend, pas même un succès : un succès qui remettrait le compteur à zéro effacerait
+            # chaque essai manqué, et le blocage n'arriverait jamais.
+            ip = self.client_address[0]
+            now = time.time()
+            until = compter_essai(ip, now)
+            if until > now:
+                wait = int((until - now) // 60) + 1
+                return self.send_json(429, {"error": f"Trop d'essais : réessayez dans {wait} min."})
+            r = run_wgpi("web", "cle-reveil", "--choisir", "--json", entree=cle)
+            if r.returncode != 0:
+                return self.send_json(400, {"error": message_erreur(r)})
+            log(f"{ip} : clé de réveil choisie")
+            try:
+                d = json.loads(r.stdout)
+            except ValueError:
+                d = None
+            return self.send_json(200, d if isinstance(d, dict) else {"ok": True})
+        if path == "/api/cle-reveil/supprimer":
+            r = run_wgpi("web", "cle-reveil", "off")
+            if r.returncode != 0:
+                return self.send_json(400, {"error": message_erreur(r)})
+            log(f"{self.client_address[0]} : clé de réveil supprimée")
+            return self.send_json(200, {"ok": True})
+
         if path == "/api/peers":
             name = str(body.get("name", "")).strip()
             if not NEW_NAME_RE.fullmatch(name):
@@ -8988,11 +10376,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         now = time.time()
         # L'essai est compté AVANT la vérification, sous le verrou : des requêtes envoyées
         # en parallèle ne peuvent pas contourner le blocage
-        with lock:
-            fails, until = failures.get(ip, (0, 0))
-            if until <= now:
-                fails += 1
-                failures[ip] = (0, now + BLOCK_SECONDS) if fails >= MAX_FAILS else (fails, 0)
+        until = compter_essai(ip, now)
         if until > now:
             wait = int((until - now) // 60) + 1
             return self.send(429, login_page(f"Trop d'essais : réessayez dans {wait} min."))
@@ -9023,12 +10407,277 @@ class Server(http.server.ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+# ---- La porte du raccourci (conception §6.5) ----
+# HTTP simple, dans le tunnel seulement : l'iPhone refuse le certificat du panneau, et sur
+# Android la confiance accordée casserait à chaque renouvellement. C'est le SEUL endroit où
+# l'API de réveil existe ; le port HTTPS du panneau, ouvert à toute la maison, ne la sert pas.
+# Même processus que le panneau, mais son propre fil, son propre serveur et son propre
+# gestionnaire : rien de commun avec la session, le cookie ou le compteur de la connexion.
+
+
+class PorteHandler(http.server.BaseHTTPRequestHandler):
+    """Une requête par connexion (HTTP/1.0), contrôlée par self.server.porte (Porte.controler).
+    Réponses en texte brut, une phrase en français que Raccourcis et HTTP Shortcuts affichent
+    telle quelle en notification. Jamais d'en-tête CORS : aucune page web n'a affaire ici."""
+    server_version = "wg-pi"
+    sys_version = ""
+    timeout = 5          # délai de lecture : un client lent ne garde pas sa place
+    corps_max = 4096
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def repondre(self, code, texte, entetes=None):
+        data = texte.encode("utf-8")
+        self.close_connection = True
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        for cle, valeur in (entetes or {}).items():
+            self.send_header(cle, valeur)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def send_error(self, code, message=None, explain=None):
+        """Les refus de http.server lui-même (requête mal formée, méthode inconnue, en-têtes
+        trop longs) : en texte brut eux aussi, sans la page HTML par défaut, et jamais vers
+        une source hors du VPN."""
+        self.close_connection = True
+        if self.server.source_permise(self.client_address[0]):
+            self.repondre(code, "Requête invalide.")
+
+    def traiter(self):
+        porte = self.server.porte
+        ip = self.client_address[0]
+        # 1. Hors du réseau du VPN : fermer sans lire le corps ni répondre, sans rien compter.
+        #    (ServeurPorte refuse déjà ces connexions avant d'en lire un seul octet.)
+        if not self.server.source_permise(ip):
+            self.close_connection = True
+            return
+        # 2. Le corps : borné, lu puis ignoré. Une longueur illisible vaut un corps trop gros,
+        #    comme dans le panneau.
+        try:
+            longueur = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            longueur = -1
+        if not 0 <= longueur <= self.corps_max:
+            return self.repondre(413, "Requête trop volumineuse.")
+        if longueur:
+            self.rfile.read(longueur)
+        # 3. Les contrôles de la conception, dans leur ordre. L'horloge monotone : un Pi n'a
+        #    pas d'horloge sauvegardée, l'heure murale saute à la synchronisation NTP.
+        try:
+            chemin = urllib.parse.urlsplit(self.path).path
+        except ValueError:
+            chemin = ""
+        try:
+            code, message, rid = porte.controler(
+                self.command, chemin, ip, self.headers.get("Host", ""), self.headers, read_conf(),
+                ressources_reveillables, time.monotonic())
+        except RessourcesIllisibles as e:
+            # Une panne, pas « ressource inconnue » : 500 et le texte fixe, le détail au
+            # journal. controler n'a encore rien réservé : la réservation de l'anti-rafale
+            # vient APRÈS la lecture des ressources, l'essai suivant passe donc aussitôt.
+            log(f"{ip} : réveil par raccourci impossible, ressources illisibles : {e}")
+            return self.repondre(500, ECHEC_ENVOI)
+        if code == 0:
+            self.close_connection = True
+            return
+        if rid is None:
+            return self.repondre(code, message, {"Allow": "POST"} if code == 405 else None)
+        # 4. L'envoi. controler a déjà réservé l'anti-rafale pour cette ressource : tant
+        #    que rien n'est parti, la réservation est levée, sinon le prochain essai serait
+        #    pris pour une rafale et rien ne partirait.
+        if not porte.en_cours.acquire(blocking=False):
+            porte.oublier_reveil(rid)
+            return self.repondre(503, "Le Pi est occupé, réessayez dans un instant.")
+        try:
+            r = run_wgpi("wake", "--origine=raccourci", rid, timeout=20)
+        except Exception as e:   # wg-pi introuvable… : un échec comme un autre
+            r = subprocess.CompletedProcess([], 1, "", str(e))
+        finally:
+            porte.en_cours.release()
+        if r.returncode != 0:
+            porte.oublier_reveil(rid)
+            # Le détail va au journal ; la réponse reste un texte fixe
+            log(f"{ip} : réveil de {rid} (raccourci) impossible : {message_erreur(r)}")
+            return self.repondre(500, ECHEC_ENVOI)
+        porte.noter_reveil(rid, time.monotonic())
+        invalider_etat()
+        log(f"{ip} : réveil de {rid} (raccourci)")
+        return self.repondre(200, message)
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = traiter
+
+
+class RessourcesIllisibles(Exception):
+    """« wg-pi json » a échoué ou rendu autre chose qu'une vue : la porte répond 500."""
+
+
+def ressources_reveillables():
+    """{id: libellé, ou l'id à défaut} des ressources qui ont une MAC. Appelée par
+    Porte.controler seulement une fois la clé reconnue, donc rarement : la vue est relue à
+    chaque fois, sans le cache de trente secondes du panneau. Ce cache ne voit pas les
+    écritures du CLI : une MAC ajoutée par « wg-pi resource add » à l'instant valait sinon
+    « Ressource inconnue » au raccourci pendant une demi-minute.
+
+    « wg-pi json » est lancé ICI, hors de cache_lock : par load_base, une requête de la porte
+    munie de la bonne clé faisait attendre /api/state. Son échec lève RessourcesIllisibles,
+    jamais une vue vide : la ressource n'est pas « inconnue », le Pi est en panne. Y compris
+    quand subprocess lève au lieu de rendre un code (wg-pi introuvable, sortie qui n'est pas
+    de l'UTF-8) : sinon l'exception sortait du gestionnaire, et le téléphone n'avait aucune
+    réponse."""
+    try:
+        r = run_wgpi("json", timeout=20)
+    except Exception as e:   # comme pour l'envoi : un échec comme un autre
+        raise RessourcesIllisibles(str(e)) from None
+    if r.returncode != 0:
+        raise RessourcesIllisibles(message_erreur(r))
+    try:
+        vue = json.loads(r.stdout).get("acces") or {}
+        return {x["id"]: x.get("libelle") or x["id"]
+                for x in vue.get("ressources") or [] if x.get("id") and x.get("mac")}
+    except (ValueError, AttributeError, TypeError, KeyError) as e:
+        raise RessourcesIllisibles(f"vue d'accès illisible ({e})") from None
+
+
+class ServeurPorte(http.server.ThreadingHTTPServer):
+    """Le serveur de la porte. « porte » (une Porte) est posée après la création ; sans
+    elle, toute connexion est refusée."""
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 8
+    porte = None
+    places_max = 8   # connexions traitées en même temps ; au-delà, fermées aussitôt
+
+    def __init__(self, adresse, gestionnaire, bind_and_activate=True):
+        self.places = threading.BoundedSemaphore(self.places_max)
+        super().__init__(adresse, gestionnaire, bind_and_activate)
+
+    def server_bind(self):
+        # IP_FREEBIND (15 sous Linux) AVANT de lier : l'adresse du Pi dans le VPN n'existe
+        # que lorsque wg0 est monté. La porte démarre donc même avant lui, et survit à son
+        # redémarrage. TCPServer et non HTTPServer : celui-ci chercherait le nom de l'adresse
+        # dans le DNS, ce qui peut bloquer au démarrage, sans aucun usage ici.
+        self.socket.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_FREEBIND", 15), 1)
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def source_permise(self, ip):
+        try:
+            return self.porte is not None and ipaddress.ip_address(ip) in self.porte.reseau
+        except ValueError:
+            return False
+
+    def verify_request(self, request, client_address):
+        # Hors du VPN : refusée à l'acceptation, avant qu'un seul octet soit lu
+        return self.source_permise(client_address[0])
+
+    def process_request(self, request, client_address):
+        if not self.places.acquire(blocking=False):
+            self.shutdown_request(request)   # plafond atteint : fermée sans réponse
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.places.release()   # le fil n'a pas démarré : il ne la rendra pas
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.places.release()
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], OSError):
+            return   # connexion coupée, délai dépassé… : sans intérêt dans le journal
+        super().handle_error(request, client_address)
+
+
+def porte_tick(etat):
+    """Ouvre, déplace ou ferme la porte d'après web.conf : elle n'écoute que si une clé
+    existe et qu'un port est enregistré. Ne lève JAMAIS : une porte qui ne peut pas écouter
+    ne doit pas emporter le panneau. Une ligne de journal par erreur distincte, et l'essai
+    recommence au tour suivant.
+
+    VPN_ADDR et VPN_NET sont lus ici, à l'appel, jamais à l'import : une valeur abîmée
+    devient une ligne de journal, pas un panneau qui ne démarre plus."""
+    port = None
+    try:
+        if etat.get("porte") is None:
+            etat["porte"] = Porte(VPN_NET, VPN_ADDR)
+        conf = read_conf()
+        if conf.get("wake_key") and conf.get("porte_reveil"):
+            port = int(conf["porte_reveil"])
+            if not 1 <= port <= 65535:
+                raise ValueError(f"port de la porte invalide : {port}")
+        if port != etat.get("port"):
+            ancien = etat.get("serveur")
+            etat["serveur"], etat["port"] = None, None
+            if ancien is not None:
+                ancien.shutdown()
+                ancien.server_close()
+                if port is None:
+                    log("Porte du réveil fermée")
+            if port is not None:
+                # Jamais une adresse vide ou 0.0.0.0 : ce serait écouter hors du tunnel
+                if ipaddress.ip_address(VPN_ADDR).is_unspecified:
+                    raise ValueError(f"adresse d'écoute non précisée : {VPN_ADDR}")
+                serveur = ServeurPorte((VPN_ADDR, port), PorteHandler)
+                try:
+                    serveur.porte = etat["porte"]
+                    threading.Thread(target=serveur.serve_forever, name="porte-reveil", daemon=True).start()
+                except BaseException:
+                    serveur.server_close()
+                    raise
+                etat["serveur"], etat["port"] = serveur, port
+                log(f"Porte du réveil à l'écoute sur {VPN_ADDR}:{port}")
+        etat["derniere_erreur"] = None
+    except Exception as e:
+        lieu = f" sur {VPN_ADDR}:{port}" if port else ""
+        texte = f"Porte du réveil : écoute impossible{lieu} ({e}) ; nouvel essai dans quelques secondes"
+        if texte != etat.get("derniere_erreur"):
+            etat["derniere_erreur"] = texte
+            log(texte)
+
+
+def porte_boucle(arret, intervalle=5):
+    """Le fil de la porte : porte_tick, puis attente, jusqu'à « arret » ; la porte est
+    refermée en sortant."""
+    etat = {"serveur": None, "port": None, "porte": None, "derniere_erreur": None}
+    try:
+        while not arret.is_set():
+            porte_tick(etat)
+            arret.wait(intervalle)
+    finally:
+        serveur = etat.get("serveur")
+        if serveur is not None:
+            try:
+                serveur.shutdown()
+                serveur.server_close()
+            except Exception as e:
+                log(f"Porte du réveil : fermeture incomplète ({e})")
+
+
 def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(os.path.join(WEB_DIR, "cert.pem"), os.path.join(WEB_DIR, "key.pem"))
     httpd = Server(("0.0.0.0", PORT), Handler)
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
+    # La porte du raccourci, dans son propre fil. Rien de ce qui la concerne ne doit empêcher
+    # le panneau de servir : ses erreurs restent dans le journal.
+    if VPN_ADDR and VPN_NET:
+        try:
+            threading.Thread(target=porte_boucle, args=(threading.Event(),),
+                             name="porte-reveil-boucle", daemon=True).start()
+        except Exception as e:
+            log(f"Porte du réveil : démarrage impossible ({e})")
     log(f"Interface web wg-pi {VERSION} à l'écoute en HTTPS sur le port {PORT}")
     httpd.serve_forever()
 
@@ -9057,6 +10706,7 @@ cmd_menu() {
         "  12) Interface web (gérer depuis le navigateur)" \
         "  13) Mettre à jour wg-pi" \
         "  14) Désinstaller" \
+        "  15) Réveiller une machine de la maison" \
         "   0) Quitter" ""
     ask c "Votre choix" "0"
     case $c in
@@ -9074,6 +10724,10 @@ cmd_menu() {
       12) (cmd_web) ;;
       13) (cmd_update) ;;
       14) (cmd_uninstall); is_installed || return 0 ;;
+      15) ( local nom
+            cmd_wake || exit
+            ask nom "Nom de la machine à réveiller (vide = annuler)" ""
+            [[ -z $nom ]] || cmd_wake "$nom" ) ;;
       0|q|Q) return 0 ;;
       *) warn "Choix inconnu." ;;
     esac
@@ -9120,6 +10774,8 @@ Utilisation : sudo wg-pi [commande]
   rename [nom] [nouveau] renommer un appareil (rien à changer sur l'appareil)
   list                  appareils et état des connexions
   qr [nom]              réafficher le QR code / exporter la config d'un appareil
+  wake [nom]            réveiller une machine de la maison (Wake-on-LAN) ;
+                        sans nom : les machines réveillables et leur état
   check                 diagnostic complet
   box                   rappel : comment configurer la box
   upnp [on|off]         ouverture du port : automatique (UPnP) ou à la main
@@ -9130,6 +10786,9 @@ Utilisation : sudo wg-pi [commande]
                         interface web d'administration (navigateur, réseau local et VPN)
   web lecture-seule [off]
                         second mot de passe qui permet de regarder, pas de modifier
+  web cle-reveil [--choisir|off]
+                        clé du raccourci de réveil sur le téléphone (VPN requis) :
+                        générée, choisie (--choisir) ou supprimée (off)
 
   ${BOLD}Accès : qui peut joindre quoi${RESET}
   group list            groupes d'appareils et leur contenu
@@ -9240,6 +10899,7 @@ main() {
     group|groupe)            cmd_group "$@" ;;
     resource|ressource)      cmd_resource "$@" ;;
     access|acces)            cmd_access "$@" ;;
+    wake|reveiller)          cmd_wake "$@" ;;
     web)                     cmd_web "$@" ;;
     web-serve)               cmd_web_serve ;;
     json)                    cmd_json ;;

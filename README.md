@@ -73,6 +73,9 @@ curl -fsSL https://raw.githubusercontent.com/y0uls/WireGuard-RP/main/wg-pi.sh | 
   retour en arrière automatique si vous ne confirmez pas.
 - **Compte de consultation** pour l'interface web : un second mot de passe qui permet de
   regarder, pas de modifier.
+- **Réveil à distance** (Wake-on-LAN) : un bouton dans le panneau, `sudo wg-pi wake`, ou une
+  touche sur le téléphone relié au VPN, et le Pi réveille le PC de la maison. Un voyant dit
+  s'il est allumé.
 - **Réglages sûrs par défaut** : clé pré-partagée par appareil, IPv6 sans fuite, compatibilité
   Docker et UFW, mises à jour de sécurité automatiques en option.
 
@@ -249,6 +252,7 @@ Une fois l'installation terminée, tout se gère avec la commande `wg-pi` :
 | `sudo wg-pi rename [nom] [nouveau]` | renommer un appareil (rien à changer sur l'appareil) |
 | `sudo wg-pi list` | appareils, trafic, groupes et état des connexions |
 | `sudo wg-pi qr [nom]` | réafficher le QR code d'un appareil |
+| `sudo wg-pi wake [nom]` | réveiller une machine de la maison (Wake-on-LAN) ; sans nom, les machines réveillables et leur état — voir [Réveiller une machine éteinte](#réveiller-une-machine-éteinte-depuis-le-vpn) |
 | `sudo wg-pi check` | diagnostic complet |
 | `sudo wg-pi box` | rappel de la configuration de la box |
 | `sudo wg-pi upnp` · `on` · `off` | ouverture du port : automatique (UPnP) ou à la main |
@@ -257,6 +261,7 @@ Une fois l'installation terminée, tout se gère avec la commande `wg-pi` :
 | `sudo wg-pi restore <fichier>` | restaurer une sauvegarde |
 | `sudo wg-pi web [off\|password\|port N]` | activer ou désactiver l'interface web, changer son mot de passe ou son port |
 | `sudo wg-pi web lecture-seule [off]` | second mot de passe qui permet de regarder, pas de modifier |
+| `sudo wg-pi web cle-reveil [--choisir\|off]` | clé du raccourci de réveil sur le téléphone : générée, choisie, ou supprimée |
 | `sudo wg-pi group …` | groupes d'appareils — voir [Qui peut joindre quoi](#qui-peut-joindre-quoi) |
 | `sudo wg-pi resource …` | appareils de la maison que vos règles peuvent citer |
 | `sudo wg-pi access …` | règles d'accès : qui peut joindre quoi, sur quels ports |
@@ -312,8 +317,11 @@ atteint ? ».
 ![L'onglet Carte : un appareil sélectionné, et tout ce qu'il peut joindre](docs/panneau-carte.png)
 
 **Serveur** — la clé publique (copiable), le port, le DNS, l'IPv6, le keepalive, le réseau de
-la maison, la version. L'essentiel — adresse publique, réseau du VPN, appareils connectés —
-reste affiché en permanence au-dessus des onglets.
+la maison, la version, et la clé du **réveil depuis le téléphone**. L'essentiel — adresse
+publique, réseau du VPN, appareils connectés — reste affiché en permanence au-dessus des
+onglets, avec, dès qu'une ressource a une adresse MAC, la carte **Réveil à distance** et
+son bouton « Réveiller » (voir
+[Réveiller une machine éteinte](#réveiller-une-machine-éteinte-depuis-le-vpn)).
 
 Thème clair, sombre ou automatique, affichage adapté au téléphone.
 
@@ -358,6 +366,7 @@ déjà (Pi-hole v6, serveur web…), il prend automatiquement le port 51821, et 
 | `sudo wg-pi web port <numéro>` | changer de port (retour automatique à l'ancien en cas d'échec) |
 | `sudo wg-pi web lecture-seule` | créer un compte de consultation (voir ci-dessous) |
 | `sudo wg-pi web lecture-seule off` | le supprimer |
+| `sudo wg-pi web cle-reveil` · `--choisir` · `off` | générer, choisir ou supprimer la clé du raccourci de réveil (voir [Réveiller une machine éteinte](#réveiller-une-machine-éteinte-depuis-le-vpn)) |
 | `sudo wg-pi web off` | désactiver |
 
 **Un compte pour regarder sans toucher**
@@ -367,6 +376,7 @@ les appareils, les débits, les accès — mais ne peut rien modifier : ni ajout
 un appareil, ni couper un accès. Les fichiers `.conf` et les QR codes ne sont pas non plus
 téléchargeables, car ils contiennent la clé privée de l'appareil. Pratique pour montrer
 l'installation, ou pour que quelqu'un vérifie que le VPN tourne sans pouvoir y toucher.
+Il peut en revanche **réveiller** une machine de la maison : cela ne change aucun réglage.
 
 Le mot de passe doit être différent de celui de l'administrateur : wg-pi refuse de
 l'enregistrer sinon, car il donnerait l'accès complet sans le dire.
@@ -455,7 +465,9 @@ sudo wg-pi access allow famille res:nas --proto=tcpudp --ports=27015,27036
 # « sudo wg-pi access list » donne les identifiants.
 sudo wg-pi access set p3 --ports=445,139
 
-# Réveiller un PC éteint depuis le VPN (Wake-on-LAN).
+# Réveiller un PC éteint (Wake-on-LAN) : la MAC suffit pour le bouton du panneau et pour
+# « sudo wg-pi wake pc-jeu ». La règle sur le port 9 ne sert qu'au réveil lancé par une
+# application du téléphone, comme Moonlight.
 sudo wg-pi resource add pc-jeu 192.168.1.18 --mac=aa:bb:cc:dd:ee:ff
 sudo wg-pi access allow famille res:pc-jeu --proto=udp --ports=9
 
@@ -581,22 +593,136 @@ redémarrage. Tant qu'il n'a pas eu lieu, le panneau l'affiche en bandeau sur **
 
 ### Réveiller une machine éteinte depuis le VPN
 
-Donnez son adresse MAC à la ressource, et le paquet magique traversera le tunnel :
+Donnez son adresse MAC à une ressource, et le Pi saura la réveiller (Wake-on-LAN). C'est
+**le Pi lui-même** qui envoie le paquet de réveil, en diffusion sur le réseau de la maison :
+la carte dont la MAC figure dans le paquet se réveille, quelle que soit l'adresse IP de la
+machine. Aucune règle d'accès n'est nécessaire pour cela.
+
+```bash
+sudo wg-pi resource add pc-jeu 192.168.1.18 --libelle="PC de jeu" --mac=aa:bb:cc:dd:ee:ff
+```
+
+Dans le panneau, c'est le champ « Réveil à distance » de la ressource (onglet Groupes,
+section Ressources). `--mac=` sans valeur retire le réveil. Avant tout, préparez le PC :
+voir [Préparer le PC](#préparer-le-pc) plus bas.
+
+La machine doit être sur le même réseau que le Pi : un paquet de réveil diffusé ne traverse
+ni un routeur, ni un VLAN séparé.
+
+#### Le bouton du panneau
+
+Dès qu'une ressource a une MAC, une carte **Réveil à distance** apparaît sur la page
+principale, au-dessus des onglets : une ligne par machine, avec un bouton **Réveiller** et
+un voyant qui se met à jour tout seul. Le même bouton et le même voyant figurent sur la
+tuile de la ressource, dans l'onglet Groupes.
+
+| Voyant | Ce qu'il veut dire |
+|---|---|
+| allumé | la machine répond, avec la MAC que vous avez donnée |
+| éteint | personne ne répond à son adresse |
+| une autre machine répond à cette adresse | une autre carte occupe l'adresse : souvent l'autre carte du même PC (Wi-Fi au lieu d'Ethernet), ou un bail que la box a redonné. Vérifiez la MAC, ou réservez l'adresse de la machine dans la box |
+| état inconnu | la ressource est un réseau, ou elle est hors du réseau de la maison, ou le Pi n'a pas pu interroger le réseau |
+
+Après un clic, le voyant est relu toutes les trois secondes pendant deux minutes : vous
+voyez la machine passer à « allumé » sans recharger la page. Le compte de consultation peut
+aussi réveiller une machine : cela ne change aucun réglage.
+
+#### La commande
+
+```bash
+sudo wg-pi wake            # les machines réveillables et leur état
+sudo wg-pi wake pc-jeu     # réveiller celle-ci (ou : sudo wg-pi reveiller pc-jeu)
+```
+
+Le menu de `sudo wg-pi` la propose aussi (choix 15). Elle annonce « paquet de réveil
+envoyé », jamais « machine réveillée » : le Pi sait seulement que le paquet est parti. Le
+voyant, ou `sudo wg-pi wake` quelques instants plus tard, vous dit si la machine a démarré.
+
+#### D'une touche sur le téléphone
+
+Un raccourci sur le téléphone — l'app **Raccourcis** sur iPhone, **HTTP Shortcuts** sur
+Android — demande au Pi de réveiller la machine. Il est protégé par une **clé de réveil**,
+qui ne sert qu'à cela : elle ne permet ni de se connecter au panneau, ni de voir vos
+machines, ni de rien modifier.
+
+1. Dans le panneau, onglet **Serveur**, section « Réveil depuis le téléphone » : **Générer
+   une clé** (conseillé), ou **Choisir ma clé** — 12 à 128 caractères, sans espace ni
+   accent, différente de vos mots de passe du panneau. Une clé générée ne s'affiche
+   **qu'une fois** : copiez-la aussitôt. En ligne de commande : `sudo wg-pi web cle-reveil`
+   (ou `sudo wg-pi web cle-reveil --choisir`).
+2. L'onglet donne l'adresse de chaque machine, par exemple
+   `http://10.8.0.1:51822/api/v1/reveil/pc-jeu`, et la **marche à suivre** sur le
+   téléphone. `10.8.0.1` est l'adresse du Pi dans le VPN ; le port est 51822, ou le suivant
+   s'il était déjà pris.
+
+Sur **iPhone ou iPad**, dans l'app Raccourcis, trois actions :
+
+1. « Régler le VPN » → **Connecter**, sur le tunnel wg-pi ;
+2. « Obtenir le contenu de l'URL » : l'adresse de la machine, méthode **POST**, en-tête
+   `Authorization` = `Bearer <votre clé>` ;
+3. « Afficher la notification », avec le résultat.
+
+Sur **Android**, dans l'app HTTP Shortcuts :
+
+1. créez le raccourci en important la commande cURL que donne le panneau :
+   `curl -X POST -H "Authorization: Bearer <votre clé>" http://10.8.0.1:51822/api/v1/reveil/pc-jeu` ;
+   pour l'essayer avant, lancez-la depuis un appareil relié au VPN (un portable connecté au
+   VPN, par exemple), jamais depuis le Pi lui-même : la porte refuse ce qui ne vient pas du
+   réseau du VPN, et le trafic du Pi n'en vient pas (curl affiche alors « Empty reply ») ;
+2. affichez la réponse en notification ;
+3. activez le « VPN permanent » pour WireGuard (Paramètres › Réseau › VPN), ou touchez la
+   tuile WireGuard avant le raccourci ;
+4. sur Android 17 et plus, acceptez l'accès au réseau local (ou activez-le dans
+   HTTP Shortcuts › Dépannage).
+
+Le Pi répond par une courte phrase que le téléphone affiche telle quelle : « Paquet de
+réveil envoyé à PC de jeu. », « Clé de réveil incorrecte. », « Choisissez la méthode POST
+dans le raccourci. »…
+
+> [!IMPORTANT]
+> Le raccourci passe **toujours par le VPN, même à la maison** : l'adresse `10.8.0.1`
+> n'existe que dans le tunnel, et rien n'écoute pour lui sur le réseau de la maison. Si
+> votre box ne sait pas joindre son propre VPN depuis chez vous, réveillez la machine depuis
+> la carte « Réveil à distance » du panneau, ou avec Moonlight en Wi-Fi.
+
+**Sécurité du raccourci**
+- La porte du raccourci n'écoute que sur l'adresse du Pi dans le VPN, et refuse tout
+  appareil qui n'est pas du VPN : rien à ouvrir sur la box. Elle parle en HTTP simple,
+  parce que l'iPhone refuse le certificat créé par le Pi ; c'est le tunnel WireGuard qui
+  chiffre l'échange. Si UFW est actif, wg-pi y autorise la porte, depuis le VPN seulement.
+- Le Pi ne garde que l'empreinte de la clé. Cinq clés fausses depuis un même appareil le
+  bloquent cinq minutes, sans rien changer à la connexion au panneau.
+- Un raccourci synchronisé par iCloud ou partagé emporte la clé avec lui. Ne la mettez
+  jamais dans un QR code ni dans un lien d'import.
+- Une nouvelle clé, générée ou choisie, remplace l'ancienne (le panneau demande
+  confirmation) : les raccourcis déjà installés cessent de marcher jusqu'à leur mise à
+  jour. **Supprimer la clé** (ou `sudo wg-pi web cle-reveil off`) referme la porte ; le
+  bouton du panneau, lui, continue de marcher. `sudo wg-pi web off` referme aussi la porte
+  en gardant la clé, et `sudo wg-pi web on` la rouvre.
+
+#### Avec Moonlight, ou une autre application du téléphone
+
+Moonlight sait aussi réveiller le PC. Le paquet part alors **du téléphone** et traverse le
+tunnel ; si le filtrage est actif, il lui faut une règle (dans le panneau : **Nouvelle
+règle**, modèle « Réveil à distance ») :
 
 ```bash
 sudo wg-pi group add gaming --libelle="Jeu"
 sudo wg-pi group join telephone gaming
-sudo wg-pi resource add pc-jeu 192.168.1.18 --mac=aa:bb:cc:dd:ee:ff
 sudo wg-pi access allow gaming res:pc-jeu --proto=udp --ports=9
 ```
 
-Le port 9 est celui du réveil : c'est celui qu'utilisent Moonlight et la plupart des
-applications. Le reste se fait tout seul.
+Le port 9 est celui qu'utilisent Moonlight et la plupart des applications. Ce chemin est
+moins fiable que le bouton : le paquet n'arrive à la carte que si l'adresse visée par
+l'application est la bonne. Un PC à deux cartes réseau, ou une application qui a retenu
+l'adresse de l'autre carte, et rien ne se passe. Le bouton, la commande et le raccourci
+n'ont pas ce problème.
 
-<details><summary>Pourquoi une adresse MAC est nécessaire</summary>
+<details><summary>Pourquoi une adresse MAC est nécessaire sur ce chemin</summary>
 
 Une machine endormie ne répond plus aux appels du réseau. Votre Pi ne sait donc pas à
-quelle carte livrer le paquet de réveil, et le jette avant même d'arriver aux règles.
+quelle carte livrer le paquet de réveil venu du téléphone, et le jette avant même
+d'arriver aux règles.
 
 Donner la MAC permet au Pi de figer l'association adresse → carte. Elle prend effet tout de
 suite, et se repose toute seule à chaque démarrage du Pi : vous n'avez rien à refaire.
@@ -605,13 +731,45 @@ Trois adresses sont refusées, parce qu'une erreur d'un seul octet y serait sans
 votre box, le Pi lui-même, et tout ce qui est hors du réseau de la maison. Une adresse
 figée ne se réapprend jamais — sur la passerelle, le Pi perdrait Internet définitivement.
 
-Vous trouverez la MAC de la machine pendant qu'elle est **allumée** :
-
-```bash
-ip neigh show 192.168.1.18
-```
-
 </details>
+
+#### Préparer le PC
+
+Un PC éteint n'écoute le réseau que si on le lui a demandé. Une fois pour toutes :
+
+- **Dans le BIOS (ou l'UEFI)** : activez le réveil par le réseau (« Wake on LAN », « Power
+  On by PCI-E »… selon la carte mère), et **désactivez l'option ErP** (ou « EuP ») : elle
+  coupe l'alimentation de la carte réseau quand le PC est éteint.
+- **Dans Windows** : désactivez le **démarrage rapide** (Panneau de configuration › Options
+  d'alimentation › Choisir l'action des boutons d'alimentation, décochez « Activer le
+  démarrage rapide »). Avec lui, « Arrêter » n'éteint pas vraiment le PC, et la carte
+  réseau n'est souvent pas prête à recevoir le paquet de réveil.
+- **Sur la carte réseau** (Gestionnaire de périphériques, propriétés de la carte
+  Ethernet) : onglet Avancé, activez « Wake on Magic Packet » (le nom varie un peu selon
+  la carte) ; onglet Gestion de l'alimentation, cochez « Autoriser ce périphérique à sortir
+  l'ordinateur du mode veille ».
+- **Donnez la MAC de la carte filaire.** Une carte Wi-Fi ne sait presque jamais réveiller
+  un PC éteint, et sur un PC qui a les deux, c'est l'erreur la plus courante. Sous Windows,
+  `ipconfig /all` la donne à la ligne « Adresse physique » de la carte Ethernet (les tirets
+  sont acceptés). Depuis le Pi, pendant que le PC est **allumé** :
+
+  ```bash
+  ip neigh show 192.168.1.18
+  ```
+
+Réservez aussi l'adresse du PC dans la box : si une autre machine récupère son bail, le
+voyant dira « une autre machine répond à cette adresse ».
+
+> [!NOTE]
+> **Limite du voyant.** Certaines cartes répondent au réseau **à la place d'un PC en
+> veille** (« ARP offload ») : le voyant affiche alors « allumé » alors que le PC dort. Un
+> PC **éteint**, lui, ne répond jamais. Si votre carte propose l'option « ARP Offload »
+> (onglet Avancé), la désactiver rend le voyant exact.
+
+Un doute ? `sudo wg-pi check` fait le point : machines réveillables, interface du Pi et sa
+liaison, clé, porte du raccourci à l'écoute, autorisation UFW.
+
+### Destinations et options des règles
 
 Les destinations possibles :
 
@@ -743,7 +901,7 @@ sudo wg-pi check
 ```
 
 Le diagnostic vérifie le service, le port, le routage, le NAT, l'adresse du Pi, l'IP publique,
-DuckDNS, UPnP et UFW. Si tout est vert et que ça ne marche pas, c'est presque toujours la
+DuckDNS, UPnP, UFW et le réveil à distance. Si tout est vert et que ça ne marche pas, c'est presque toujours la
 **redirection de port sur la box** : protocole UDP, bon port, bonne IP du Pi.
 
 <details>
@@ -879,9 +1037,27 @@ depuis le terminal.
 </details>
 
 <details>
+<summary><b>La machine ne se réveille pas</b></summary>
+
+- Revoyez [Préparer le PC](#préparer-le-pc) : réveil activé dans le BIOS et option ErP
+  coupée, démarrage rapide de Windows désactivé, « Wake on Magic Packet » activé, et surtout
+  la MAC de la carte **filaire**.
+- Le voyant dit « une autre machine répond à cette adresse » : la MAC donnée n'est pas celle
+  de la carte qui porte cette adresse.
+- `sudo wg-pi check` dit si l'interface du Pi a sa liaison, et si la porte du raccourci
+  écoute.
+- Le raccourci ne répond pas du tout : le VPN est-il connecté sur le téléphone, même à la
+  maison ?
+
+</details>
+
+<details>
 <summary><b>Journaux</b></summary>
 
-- Installation : `/var/log/wg-pi.log`
+- Installation : `/var/log/wg-pi.log` (aussi chaque réveil, avec son issue : « paquet
+  envoyé » ou « échec »)
+- Panneau et porte du raccourci : `journalctl -u wg-pi-web` (porte à l'écoute ou non,
+  réveils demandés par le panneau ou le raccourci, et le détail d'un échec)
 - Service WireGuard : `journalctl -u wg-quick@wg0`
 - État brut : `sudo wg show`
 
@@ -901,6 +1077,7 @@ depuis le terminal.
 | Mises à jour | `unattended-upgrades` en option, dépôts Raspberry Pi OS inclus |
 | Sécurité des fichiers | clés et token DuckDNS en `600` (lisibles par root seulement) |
 | Interface web | Python (bibliothèque standard) en HTTPS sur le port 443 (51821 s'il est pris), réseau local et VPN uniquement, service `wg-pi-web` |
+| Réveil à distance | paquet magique envoyé par le Pi en diffusion sur le réseau de la maison (UDP, ports 9 et 7) ; voyant par une sonde ARP ; raccourci du téléphone servi en HTTP sur l'adresse du Pi dans le VPN (port 51822 par défaut), aux appareils du VPN seulement |
 | Règles d'accès | chaînes `iptables` dédiées, construites à froid puis basculées d'un coup ; un accès refusé répond `REJECT`, donc « connexion refusée » tout de suite au lieu d'une longue attente |
 | Garde-fous | SSH accepté quoi qu'il arrive et qu'aucune règle ne peut retirer ; annulation automatique en 2 minutes sans confirmation, réarmée au redémarrage |
 
@@ -915,7 +1092,7 @@ Fichiers créés sur le Pi :
 | `/etc/wg-pi/access.conf` | groupes, ressources et règles d'accès (lisible, modifiable à la main) |
 | `/etc/sysctl.d/99-wg-pi.conf` | activation du routage |
 | `/usr/local/sbin/wg-pi` | la commande de gestion |
-| `/etc/wg-pi/web.conf`, `/etc/wg-pi/web/` | interface web : port, mot de passe haché, certificat HTTPS |
+| `/etc/wg-pi/web.conf`, `/etc/wg-pi/web/` | interface web : port, mot de passe haché, empreinte de la clé de réveil, certificat HTTPS |
 | `~/wireguard-clients/` | copies des configurations et QR codes, pour les récupérer facilement |
 
 ## Pourquoi ce projet

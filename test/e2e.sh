@@ -265,6 +265,156 @@ curl -sk -c "$ROJAR" -o /dev/null -X POST --data-urlencode "password=$RO" "https
 eq "la consultation voit le redemarrage demande" "$(champ /api/systeme "$ROJAR" reboot)" "True"
 rm -f /run/reboot-required "$APIJAR" "$ROJAR"
 
+echo "-- reveil a distance : voyant, porte du raccourci, retour de wg0"
+# Le vrai envoi et la vraie sonde ARP ne se prouvent qu ici : les tests unitaires detournent
+# l envoi vers 127.0.0.1, et la sonde exige root et AF_PACKET.
+read -r LANIF LANIP LANGW <<<"$(bash -c "$LOAD; echo \"\$LAN_IF \$LAN_IP \$LAN_GW\"")"
+# Une adresse du reseau de la maison ou personne ne repond : ni le Pi, ni la passerelle.
+LIBRE=""
+for n in 250 251 252 253 254; do
+  c="${LANIP%.*}.$n"
+  [[ $c == "$LANIP" || $c == "$LANGW" ]] && continue
+  ping -c1 -W1 "$c" >/dev/null 2>&1 && continue
+  LIBRE=$c
+  break
+done
+eq "une adresse libre est trouvee dans le reseau de la maison" "$([[ -n $LIBRE ]] && echo oui || echo non)" "oui"
+wg-pi resource add pcreveil "$LIBRE" --mac=02:00:00:00:00:01 >/tmp/e2e-res.log 2>&1
+# Le filtrage est actif : toute ecriture rearme l annulation automatique, qu on confirme
+# comme le ferait l utilisateur — sinon le filtrage se defait deux minutes plus tard.
+wg-pi access confirm >/dev/null 2>&1
+eq "la ressource reveillable est enregistree" \
+   "$(grep -c "^RES|pcreveil|pcreveil|$LIBRE|02:00:00:00:00:01\$" /etc/wg-pi/access.conf)" "1"
+# Une machine endormie ne repond plus a l ARP : sans association figee, le Pi jetterait
+# le paquet magique avant meme de l envoyer.
+eq "l association adresse -> carte est figee" \
+   "$(ip neigh show "$LIBRE" dev "$LANIF" | grep -c 'lladdr 02:00:00:00:00:01 PERMANENT')" "1"
+
+# Le voyant, sur une vraie sonde ARP. La passerelle Docker repond toujours : avec sa vraie
+# MAC elle est « allumee » ; la meme adresse avec une autre MAC, c est une machine
+# remplacee. Ces lignes sont ajoutees a la main : « resource add » refuse, a raison, de
+# donner une MAC a la box. Elles repartent en fin de sous-section.
+ping -c1 -W1 "$LANGW" >/dev/null 2>&1
+MACGW=$(ip neigh show "$LANGW" dev "$LANIF" | awk '{ for (i = 1; i < NF; i++) if ($i == "lladdr") print $(i + 1) }' | head -1)
+eq "la MAC de la passerelle est connue" "$([[ $MACGW =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] && echo oui || echo non)" "oui"
+{ echo "RES|gwvraie|Passerelle|$LANGW|$MACGW"; echo "RES|gwfausse|Machine remplacee|$LANGW|02:00:00:00:00:02"; } >> /etc/wg-pi/access.conf
+ETATS=$(wg-pi wake --etat 2>/dev/null)
+etat_de() {
+  python3 -c 'import json,sys; print({e["id"]: e["etat"] for e in json.load(sys.stdin)}.get(sys.argv[1]))' "$1" <<<"$ETATS" 2>/dev/null
+}
+eq "--etat ne sort que du JSON" "$(python3 -c 'import json,sys; print(type(json.load(sys.stdin)).__name__)' <<<"$ETATS" 2>/dev/null)" "list"
+eq "la passerelle avec sa vraie MAC : allume" "$(etat_de gwvraie)" "allume"
+eq "la meme adresse avec une autre MAC : autre" "$(etat_de gwfausse)" "autre"
+eq "l adresse ou personne ne repond : eteint" "$(etat_de pcreveil)" "eteint"
+
+# La porte du raccourci, en HTTP simple, sur l adresse du Pi dans le VPN.
+CLEJSON=$(wg-pi web cle-reveil --json 2>/dev/null)
+json_de() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1" <<<"$CLEJSON" 2>/dev/null; }
+CLE=$(json_de cle) PORTE=$(json_de port)
+eq "une cle de 32 caracteres est generee" "$([[ $CLE =~ ^[a-z0-9]{32}$ ]] && echo oui || echo non)" "oui"
+eq "la porte est sur l adresse du Pi dans le VPN" "$(json_de adresse)" "10.8.0.1"
+eq "la porte n est pas sur le port du panneau" "$([[ $PORTE =~ ^[0-9]+$ && $PORTE != "$PORT" ]] && echo oui || echo non)" "oui"
+URL="http://10.8.0.1:$PORTE/api/v1/reveil/pcreveil"
+# Un vrai appareil du VPN. Une requete partie du Pi lui-meme vers 10.8.0.1 ne prouverait
+# rien : elle sort par lo, et la regle MASQUERADE du VPN (« -s 10.8.0.0/24 ! -o wg0 ») lui
+# donne l adresse d eth0 — la porte la refuse alors, a raison, comme une source hors du
+# VPN. L appareil « telephone » vit donc dans son propre espace reseau, relie au Pi par une
+# paire veth, et passe par un vrai tunnel WireGuard : sa source est 10.8.0.2.
+client_vpn() {
+  local conf=/etc/wg-pi/clients/telephone.conf
+  ip netns del wgpi-tel 2>/dev/null
+  ip link del wgpi-tel0 2>/dev/null
+  ip netns add wgpi-tel &&
+  ip link add wgpi-tel0 type veth peer name wgpi-tel1 netns wgpi-tel &&
+  ip addr add 192.0.2.1/30 dev wgpi-tel0 && ip link set wgpi-tel0 up &&
+  ip -n wgpi-tel addr add 192.0.2.2/30 dev wgpi-tel1 && ip -n wgpi-tel link set wgpi-tel1 up &&
+  ip -n wgpi-tel link set lo up &&
+  ip -n wgpi-tel link add wgtel type wireguard &&
+  ip netns exec wgpi-tel wg set wgtel private-key <(sed -n 's/^PrivateKey = //p' "$conf") \
+    peer "$(wg show wg0 public-key)" preshared-key <(sed -n 's/^PresharedKey = //p' "$conf") \
+    endpoint "192.0.2.1:$(wg show wg0 listen-port)" allowed-ips 10.8.0.0/24 &&
+  ip -n wgpi-tel addr add "$(sed -n 's/^Address = \([0-9.]*\)\/.*/\1/p' "$conf")/32" dev wgtel &&
+  ip -n wgpi-tel link set wgtel up &&
+  ip -n wgpi-tel route add 10.8.0.0/24 dev wgtel
+}
+if client_vpn; then ok "un appareil du VPN est monte (vrai tunnel WireGuard)"; else ko "l appareil du VPN ne se monte pas"; fi
+# « <statut HTTP> <code de sortie de curl> » : un 000 ne se lit qu avec le code de curl,
+# 52 (connexion acceptee puis fermee sans reponse) ou 7 (rien n ecoute). Depuis l appareil
+# du VPN ; porte_pi part du Pi lui-meme.
+porte() {
+  local code rc
+  code=$(ip netns exec wgpi-tel curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@" 2>/dev/null)
+  rc=$?
+  echo "$code $rc"
+}
+porte_pi() {
+  local code rc
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$@" 2>/dev/null)
+  rc=$?
+  echo "$code $rc"
+}
+# La porte relit web.conf toutes les cinq secondes : quinze secondes au plus.
+attendre_porte() {
+  local i=0
+  while (( i < 30 )); do
+    [[ $(porte "$URL") == "$1" ]] && return 0
+    sleep 0.5
+    i=$(( i + 1 ))
+  done
+  return 1
+}
+if attendre_porte "405 0"; then ok "la porte s ouvre dans les 15 s"; else ko "la porte ne s ouvre pas"; fi
+eq "POST et bonne cle : 200" "$(porte -X POST -H "Authorization: Bearer $CLE" "$URL")" "200 0"
+ge "le reveil est journalise avec son origine" \
+   "$(grep -c 'réveil de pcreveil (02:00:00:00:00:01) depuis raccourci' /var/log/wg-pi.log)" "1"
+ge "et le panneau nomme l appareil du VPN qui l a demande" \
+   "$(journalctl -u wg-pi-web --no-pager | grep -c '10.8.0.2 : réveil de pcreveil (raccourci)')" "1"
+eq "GET : 405" "$(porte "$URL")" "405 0"
+# La source hors du VPN est refusee a l acceptation : aucune reponse, rien de compte.
+eq "source hors du VPN : connexion fermee sans reponse" "$(porte_pi --interface "$LANIP" -X POST -H "Authorization: Bearer $CLE" "$URL")" "000 52"
+wg-pi check >/tmp/e2e-check-reveil.log 2>&1
+eq "le diagnostic voit la porte a l ecoute" "$(grep -c "porte 10.8.0.1:$PORTE" /tmp/e2e-check-reveil.log)" "1"
+eq "et ne lui reproche rien" "$(grep -c 'porte du réveil' /tmp/e2e-check-reveil.log)" "0"
+MAUVAISES=""
+for _ in 1 2 3 4 5; do
+  MAUVAISES+="$(porte -X POST -H 'Authorization: Bearer mauvaise-cle-de-reveil' "$URL" | cut -d' ' -f1) "
+done
+eq "cinq mauvaises cles : 401 chacune" "$MAUVAISES" "401 401 401 401 401 "
+eq "puis la bonne cle est bloquee : 429" "$(porte -X POST -H "Authorization: Bearer $CLE" "$URL")" "429 0"
+
+# wg0 absent au demarrage du panneau : le panneau doit demarrer quand meme, et la porte
+# suivre le retour du tunnel (IP_FREEBIND), sans redemarrage du panneau.
+systemctl stop wg-quick@wg0
+systemctl restart wg-pi-web
+eq "wg0 est arrete" "$(systemctl is-active wg-quick@wg0)" "inactive"
+if attendre_panneau "$PORT"; then ok "sans wg0, le panneau repond en HTTPS"; else ko "sans wg0, le panneau ne repond pas"; fi
+PID_PANNEAU=$(systemctl show -p MainPID --value wg-pi-web)
+ecoute_porte() {
+  local i=0
+  while (( i < 30 )); do
+    ss -Hltn "sport = :$PORTE" 2>/dev/null | awk -v a="10.8.0.1:$PORTE" '$4 == a { f = 1 } END { exit !f }' && return 0
+    sleep 0.5
+    i=$(( i + 1 ))
+  done
+  return 1
+}
+if ecoute_porte; then ok "sans wg0, la porte ecoute deja sur 10.8.0.1"; else ko "sans wg0, la porte n ecoute pas"; fi
+systemctl start wg-quick@wg0
+eq "wg0 est revenu" "$(systemctl is-active wg-quick@wg0)" "active"
+# Le Pi a perdu la session du tunnel : l appareil se reconnecte, comme un telephone qui
+# rouvre le VPN, au lieu d attendre que WireGuard s en apercoive de lui-meme.
+client_vpn || ko "l appareil du VPN ne se remonte pas"
+if attendre_porte "405 0"; then ok "la porte repond dans les 15 s apres le retour de wg0"; else ko "la porte ne repond pas apres le retour de wg0"; fi
+eq "et le panneau n a pas ete redemarre pour cela" "$(systemctl show -p MainPID --value wg-pi-web)" "$PID_PANNEAU"
+
+wg-pi web cle-reveil off >/dev/null 2>&1
+eq "la cle est retiree de web.conf" "$(grep -cE '^(wake_key|porte_reveil)=' /etc/wg-pi/web.conf)" "0"
+if attendre_porte "000 7"; then ok "la porte se ferme dans les 15 s (rien n ecoute)"; else ko "la porte ecoute encore apres cle-reveil off"; fi
+
+ip netns del wgpi-tel 2>/dev/null
+sed -i '/^RES|gw\(vraie\|fausse\)|/d' /etc/wg-pi/access.conf
+eq "les lignes ajoutees a la main sont retirees" "$(grep -c '^RES|gw' /etc/wg-pi/access.conf)" "0"
+
 echo "-- sauvegarde et restauration"
 wg-pi backup >/tmp/e2e-backup.log 2>&1
 SAUVE=$(sed -n 's/.*Sauvegarde créée : //p' /tmp/e2e-backup.log | tr -d '[:space:]')
@@ -290,6 +440,9 @@ eq "aucune coupure IPv6 ne subsiste" \
    "$(ip6tables -S FORWARD | grep -cE '^-A FORWARD -[io] wg0 -j REJECT')" "0"
 eq "aucune regle NAT ne subsiste" "$(iptables -t nat -S POSTROUTING | grep -c 'MASQUERADE')" "0"
 eq "aucune unite systemd ne subsiste" "$(ls /etc/systemd/system/ 2>/dev/null | grep -c 'wg-pi')" "0"
+# Une association figee survivrait a tout et detournerait vers une carte inexistante le
+# trafic du Pi vers cette adresse.
+eq "aucune association figee ne subsiste" "$(ip neigh show "$LIBRE" dev "$LANIF" | grep -c PERMANENT)" "0"
 
 echo "-- restauration sur un systeme nettoye"
 if timeout 900 bash "$WG" restore "$SAUVE" >/tmp/e2e-restore.log 2>&1; then
@@ -306,6 +459,8 @@ eq "la confirmation est revenue" "$([[ -f /etc/wg-pi/access-confirme ]] && echo 
 # Et surtout : le filtrage est reellement reapplique, pas seulement demande.
 ge "le filtrage est reapplique" "$(iptables -S | grep -c '^-N WGPI')" "6"
 eq "etat lu dans le noyau apres restauration" "$(bash -c "$LOAD; access_kernel_state")" "actif"
+eq "l association du reveil est figee de nouveau" \
+   "$(ip neigh show "$LIBRE" dev "$LANIF" | grep -c 'lladdr 02:00:00:00:00:01 PERMANENT')" "1"
 
 echo
 echo "  $pass réussi(s), $fail échoué(s)"

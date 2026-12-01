@@ -182,14 +182,14 @@ function install(ids) {
      tests existants comptent sur ce refus. Un test qui veut suivre une ecriture jusqu au
      bout pose « env.reponse » avant de declencher. */
   const requetes = [];
-  const etat = {reponse: null};
+  const etat = {reponse: null, reponses: Object.create(null)};
   poser("fetch", function (url, opts) {
     const o = opts || {};
     requetes.push({url: String(url), method: o.method || "GET",
                    body: o.body ? JSON.parse(o.body) : null,
                    entetes: o.headers || {}});
-    if (!etat.reponse) { return Promise.reject(new Error("aucun reseau dans les tests")); }
-    const r = etat.reponse;
+    const r = etat.reponses[String(url)] || etat.reponse;
+    if (!r) { return Promise.reject(new Error("aucun reseau dans les tests")); }
     return Promise.resolve({
       ok: r.ok !== false, status: r.status || 200,
       json: function () { return Promise.resolve(r.data || {}); }

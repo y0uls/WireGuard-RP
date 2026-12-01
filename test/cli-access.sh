@@ -28,7 +28,8 @@ sed -e "s|^readonly STATE_DIR=.*|readonly STATE_DIR='$TMP/etc'|" \
     "$SCRIPT" > "$TMP/full.sh"
 # Le marqueur de redirection est verifie comme les autres : un « sed » qui ne mord plus
 # ferait ecrire le test dans le VRAI /run, ce que la suite promet de ne jamais faire.
-for marqueur in "STATE_DIR='$TMP/etc'" "WG_DIR='$TMP/wg'" "LOCK_FILE='$TMP/lock'" "SYS_FILE='$TMP/run/systeme.json'" "REBOOT_FILE='$TMP/reboot-required'"; do
+# SYS_DIR aussi : la sonde du reveil y garde sa derniere erreur.
+for marqueur in "STATE_DIR='$TMP/etc'" "WG_DIR='$TMP/wg'" "LOCK_FILE='$TMP/lock'" "SYS_DIR='$TMP/run'" "SYS_FILE='$TMP/run/systeme.json'" "REBOOT_FILE='$TMP/reboot-required'"; do
   grep -q "$marqueur" "$TMP/full.sh" || { echo "Redirection manquante : $marqueur" >&2; exit 2; }
 done
 if [[ $(tail -n1 "$TMP/full.sh") == 'main "$@"' ]]; then
@@ -1181,6 +1182,223 @@ silent cmd_remove telephone --yes
 eq "celle de l appareil supprime est partie" "$(rows | grep -c '^MEMBER|telephone|')" "0"
 eq "celle de l autre est intacte" "$(rows | grep -c '^MEMBER|pc-salon|')" "1"
 eq "et le groupe existe toujours" "$(rows | grep -c '^GROUP|conf|')" "1"
+
+echo
+echo "-- reveil"
+# L envoi reel part par eth0 et ne se verifie qu en bout en bout. Ici, WGPI_REVEIL_TEST
+# detourne l envoi vers 127.0.0.1:<port>, SANS liaison a l interface : un ecouteur UDP local,
+# lance en arriere-plan et arrete par son PID, note la taille de chaque datagramme recu.
+# Il s arrete aussi de lui-meme apres une minute sans rien recevoir, si le test meurt avant.
+ECOUTE='
+import os, socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+s.settimeout(60)
+with open(sys.argv[2] + ".tmp", "w") as f:
+    print(s.getsockname()[1], file=f)
+os.replace(sys.argv[2] + ".tmp", sys.argv[2])
+while True:
+    try:
+        d = s.recv(2048)
+    except socket.timeout:
+        break
+    with open(sys.argv[1], "a") as f:
+        print(len(d), file=f)
+'
+: > "$TMP/recus"
+python3 -I -c "$ECOUTE" "$TMP/recus" "$TMP/port" >/dev/null 2>&1 &
+ECOUTEUR=$!
+for _ in $(seq 50); do [[ -s $TMP/port ]] && break; sleep 0.1; done
+PORT=$(cat "$TMP/port" 2>/dev/null)
+# Sans port, WGPI_REVEIL_TEST serait vide et le test enverrait VRAIMENT sur eth0.
+[[ -n $PORT ]] || { echo "Ecouteur UDP local impossible : python3 est-il installe ?" >&2; exit 2; }
+# Les tailles recues, separees par des espaces, puis le fichier est vide. L envoi est fini
+# quand la commande rend la main ; on attend seulement que l ecouteur ait tout ecrit.
+recus() {
+  local avant=-1 n
+  for _ in $(seq 30); do
+    n=$(wc -l < "$TMP/recus")
+    (( n > 0 && n == avant )) && break
+    avant=$n
+    sleep 0.2
+  done
+  paste -sd ' ' "$TMP/recus"
+  : > "$TMP/recus"
+}
+# --etat avec une fausse sonde : elle note ses arguments et repond « allume » pour le
+# couple adresse=MAC de pc, comme la vraie (une ligne par couple recu).
+etat_json() {
+  : > "$TMP/sonde-args"
+  ( source "$SRC"; TTY=""; AUTO=1
+    wake_sonde() { echo "$*" >> "$TMP/sonde-args"; echo "192.168.1.18=cc:96:e5:20:8e:33 allume"; }
+    cmd_wake --etat ) 2>/dev/null
+}
+# Deux ressources sur la meme adresse, deux MAC : la sonde classe chaque couple. L etat
+# lu par adresse donnait aux deux celui de la derniere. Bout en bout : e2e.sh, passerelle.
+etat_json_meme_ip() {
+  ( source "$SRC"; TTY=""; AUTO=1
+    wake_sonde() {
+      echo "$*" >> "$TMP/sonde-args"
+      echo "192.168.1.18=cc:96:e5:20:8e:33 allume"
+      echo "192.168.1.18=10:f6:0a:74:5c:20 autre"
+    }
+    cmd_wake --etat ) 2>/dev/null
+}
+# Une sonde impossible (EPERM, socket refusee) : code 3, rien sur la sortie standard.
+# L erreur rendue est EFAUX, ou celle donnee en argument.
+etat_json_echec() {
+  ( source "$SRC"; TTY=""; AUTO=1
+    ERREUR_SONDE=${1:-EFAUX}
+    wake_sonde() { echo "$ERREUR_SONDE" >&2; return 3; }
+    cmd_wake --etat ) 2>/dev/null
+}
+# « constructor » est un identifiant valide : un objet indexe par identifiant le
+# confondrait avec une propriete de JavaScript, d ou une LISTE. Remplace le fichier d acces.
+etat_json_constructor() {
+  { echo "V|1"; echo "MODE|ouvert"; echo "RES|constructor|Constructor|192.168.1.19|aa:bb:cc:dd:ee:02"; } > "$ACC"
+  etat_json
+}
+
+silent cmd_resource add pc 192.168.1.18 --libelle="Serveur Gaming" --mac=cc:96:e5:20:8e:33
+silent cmd_resource add sansmac 192.168.1.30
+eq "la diffusion du reseau de la maison" "$( source "$SRC"; LAN_IP=192.168.1.50; LAN_PREFIX=24; wake_diffusion )" "192.168.1.255"
+eq "une ressource inconnue est refusee" "$(runok cmd_wake fantome)" non
+eq "et le refus la nomme" "$(run cmd_wake fantome | grep -c 'Ressource inconnue')" "1"
+eq "une ressource sans MAC est refusee" "$(runok cmd_wake sansmac)" non
+eq "un nom en tiret est refuse" "$(runok cmd_wake -x)" non
+eq "deux noms sont refuses" "$(runok cmd_wake pc sansmac)" non
+eq "le reveil reussit" "$(WGPI_REVEIL_TEST=$PORT runok cmd_wake pc)" oui
+eq "trois paquets de 102 octets recus" "$(recus)" "102 102 102"
+eq "le journal nomme la ressource et l origine" "$(grep -c 'réveil de pc (cc:96:e5:20:8e:33) depuis cli' "$TMP/log")" "1"
+eq "et dit que le paquet est parti, apres l envoi" "$(grep -c 'réveil de pc (cc:96:e5:20:8e:33) depuis cli : paquet envoyé$' "$TMP/log")" "1"
+eq "option avant le nom" "$(WGPI_REVEIL_TEST=$PORT runok cmd_wake --origine=panneau pc)" oui
+eq "option apres le nom" "$(WGPI_REVEIL_TEST=$PORT runok cmd_wake pc --origine=raccourci)" oui
+eq "les deux origines sont journalisees" "$(grep -cE 'depuis (panneau|raccourci)' "$TMP/log")" "2"
+eq "l interface absente donne le remede" "$( source "$SRC"; LAN_IF=nexiste0; wake_envoyer aa:bb:cc:dd:ee:ff 255.255.255.255 2>&1 | grep -c 'sudo wg-pi box')" "1"
+# Un envoi qui echoue localement, par le vrai chemin (sans WGPI_REVEIL_TEST) : l interface
+# des reglages n existe nulle part, donc rien ne part sur le reseau. Jamais annonce comme
+# envoye, et le journal garde l echec : une ligne ecrite AVANT l envoi disait le contraire.
+sed -i "s/^LAN_IF=.*/LAN_IF=nexiste0/" "$TMP/etc/settings.conf"
+ECHEC=$( ( source "$SRC"; TTY=""; AUTO=1; unset WGPI_REVEIL_TEST; cmd_wake pc ) 2>&1; echo "code=$?")
+sed -i "s/^LAN_IF=.*/LAN_IF=eth0/" "$TMP/etc/settings.conf"
+eq "envoi impossible : code non nul" "$(grep -c '^code=0$' <<<"$ECHEC")" "0"
+eq "et rien n est annonce" "$(grep -c 'Paquet de réveil envoyé' <<<"$ECHEC")" "0"
+eq "le journal garde l echec et sa raison" "$(grep -c 'réveil de pc (cc:96:e5:20:8e:33) depuis cli : échec (ENODEV)$' "$TMP/log")" "1"
+eq "et ne le dit pas envoye" "$(grep -c 'depuis cli : paquet envoyé' "$TMP/log")" "1"
+# une ligne RES ajoutee a la main : loin, cible 10.9.9.9 avec une MAC (hors reseau)
+echo "RES|loin|loin|10.9.9.9|aa:bb:cc:dd:ee:01" >> "$ACC"
+eq "hors reseau : avertissement" "$(WGPI_REVEIL_TEST=$PORT run cmd_wake loin | grep -c 'hors du réseau de la maison')" "1"
+eq "sans argument, la liste nomme la machine" "$(run cmd_wake | grep -c 'Serveur Gaming')" "1"
+eq "l etat est un tableau JSON" "$(etat_json)" '[{"id":"pc","etat":"allume"},{"id":"loin","etat":"inconnu"}]'
+eq "la cible hors reseau n est jamais sondee" "$(grep -c '10.9.9.9' "$TMP/sonde-args")" "0"
+eq "sonde en echec : tout est inconnu" "$(etat_json_echec)" '[{"id":"pc","etat":"inconnu"},{"id":"loin","etat":"inconnu"}]'
+eq "et l echec est journalise" "$(grep -c 'EFAUX' "$TMP/log")" "1"
+# Le panneau interroge l etat toutes les 15 s, et le journal n est jamais tourne : la meme
+# panne ne s y ecrit qu une fois. La derniere erreur est gardee sous SYS_DIR (redirige ici).
+etat_json_echec >/dev/null
+eq "la meme erreur une seconde fois : pas de nouvelle ligne" "$(grep -c 'EFAUX' "$TMP/log")" "1"
+eq "la derniere erreur est gardee sous SYS_DIR" "$(grep -c 'EFAUX' "$TMP/run/reveil-sonde-erreur" 2>/dev/null)" "1"
+etat_json_echec EAUTRE >/dev/null
+eq "une autre erreur, elle, est journalisee" "$(grep -c 'EAUTRE' "$TMP/log")" "1"
+etat_json >/dev/null
+etat_json_echec EAUTRE >/dev/null
+eq "la meme erreur revenue apres une sonde reussie l est aussi" "$(grep -c 'EAUTRE' "$TMP/log")" "2"
+eq "un identifiant constructor reste du JSON valide" "$(etat_json_constructor | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["id"])')" "constructor"
+{ echo "V|1"; echo "MODE|ouvert"
+  echo "RES|pc|PC filaire|192.168.1.18|cc:96:e5:20:8e:33"
+  echo "RES|pcwifi|PC en Wi-Fi|192.168.1.18|10:f6:0a:74:5c:20"; } > "$ACC"
+: > "$TMP/sonde-args"
+eq "meme adresse, deux MAC : chacune son etat" "$(etat_json_meme_ip)" '[{"id":"pc","etat":"allume"},{"id":"pcwifi","etat":"autre"}]'
+eq "la sonde recoit les deux couples" "$(cat "$TMP/sonde-args")" "192.168.1.18=cc:96:e5:20:8e:33 192.168.1.18=10:f6:0a:74:5c:20"
+eq "l alias reveiller est branche" "$(grep -cE 'wake\|reveiller\) +cmd_wake' "$SCRIPT")" "1"
+kill "$ECOUTEUR" 2>/dev/null
+wait "$ECOUTEUR" 2>/dev/null
+
+echo
+echo "-- cle de reveil par cmd_web"
+# Un faux ufw INACTIF en tete du PATH : lance en root sur un Pi en service, le test ne doit
+# jamais poser de vraie regle dans le pare-feu de la machine.
+mkdir -p "$TMP/sansufw"
+{ echo '#!/bin/sh'; echo 'echo "Status: inactive"'; } > "$TMP/sansufw/ufw"
+chmod +x "$TMP/sansufw/ufw"
+PATH_AVANT=$PATH
+PATH=$TMP/sansufw:$PATH
+echo "password=$(printf '%s' motdepasse-admin | ( source "$SRC"; web_hash_password ))" > "$TMP/etc/web.conf"
+eq "cmd_web rend le code 3 tel quel" "$(printf 'motdepasse-admin' | ( source "$SRC"; TTY=""; AUTO=1; cmd_web cle-reveil --choisir --json ) >/dev/null 2>&1; echo $?)" "3"
+eq "cmd_web --json ne sort que du JSON" "$( ( source "$SRC"; TTY=""; AUTO=1; cmd_web cle-reveil --json ) 2>/dev/null | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin)))')" "['adresse', 'cle', 'port']"
+PATH=$PATH_AVANT
+
+echo
+echo "-- diagnostic du reveil (wg-pi check)"
+# wake_diag sous PATH confine : faux ss et faux ufw dans SBIN, jamais les ports ni le
+# pare-feu de la machine qui lance les tests. La porteuse est lue dans /sys : aucune
+# assertion n en depend, sauf celle qui vise une interface qui n existe nulle part.
+# fail part sur la sortie d erreur : diag fusionne les deux.
+diag() { ( source "$SRC"; TTY=""; AUTO=1; PATH=$SBIN:$OUTILS; load_settings; wake_diag ) 2>&1; }
+diagrc() { ( source "$SRC"; TTY=""; AUTO=1; PATH=$SBIN:$OUTILS; load_settings; wake_diag ) >/dev/null 2>&1; echo $?; }
+# LAN_IF vient des reglages, pas d une variable en lecture seule : on peut la detourner.
+diag_lan() { ( source "$SRC"; TTY=""; AUTO=1; PATH=$SBIN:$OUTILS; load_settings; LAN_IF=$1; wake_diag ) 2>&1; }
+# Une empreinte et un port, comme les ecrit « web cle-reveil ». La cle elle-meme n est
+# jamais lue par le diagnostic : seule sa presence compte.
+avec_cle() { { echo 'wake_key=sha256$0123456789abcdef'; echo 'porte_reveil=51822'; } > "$TMP/etc/web.conf"; }
+# Les sections precedentes laissent une ressource avec MAC et une cle : on repart de zero,
+# sous un autre nom de ressource.
+{ echo "V|1"; echo "MODE|ouvert"; } > "$ACC"
+: > "$TMP/etc/web.conf"
+sans ss; sans ufw
+eq "sans ressource reveillable, rien n est dit" "$(diag | grep -ci 'réveil')" "0"
+eq "et rien n est reproche" "$(diagrc)" "0"
+silent cmd_resource add pcdiag 192.168.1.18 --mac=cc:96:e5:20:8e:33
+eq "MAC sans cle : desactive" "$(diag | grep -c 'aucune clé')" "1"
+eq "le compte et l interface sont dits" "$(diag | grep -c '1 ressource(s) réveillable(s), interface eth0 (porteuse : ')" "1"
+eq "sans cle, rien a reprocher" "$(diagrc)" "0"
+eq "interface introuvable : porteuse non" "$(diag_lan nexiste0 | grep -c 'porteuse : non')" "1"
+eq "et le remede est donne" "$(diag_lan nexiste0 | grep -c 'introuvable.*sudo wg-pi box')" "1"
+eq "ce n est qu un avertissement" "$( ( source "$SRC"; TTY=""; AUTO=1; PATH=$SBIN:$OUTILS; load_settings; LAN_IF=nexiste0; wake_diag ) >/dev/null 2>&1; echo $?)" "0"
+eq "porte a l ecoute" "$(avec_cle; faux ss 0 'LISTEN 0 8 10.8.0.1:51822 0.0.0.0:*'; diag | grep -c 'porte 10.8.0.1:51822')" "1"
+eq "et tout est en ordre" "$(diagrc)" "0"
+# Un port recopie a la main avec un zero en tete : le panneau l ecoute sur 5182 (il lit un
+# nombre), et le diagnostic doit chercher ce meme nombre dans « ss ».
+eq "un port ecrit 05182 a la main est compare comme 5182" "$( { echo 'wake_key=sha256$0123456789abcdef'; echo 'porte_reveil=05182'; } > "$TMP/etc/web.conf"; faux ss 0 'LISTEN 0 8 10.8.0.1:5182 0.0.0.0:*'; diag | grep -c 'porte 10.8.0.1:5182')" "1"
+avec_cle
+eq "un autre programme sur ce port n est pas la porte" "$(faux ss 0 'LISTEN 0 128 0.0.0.0:51822 0.0.0.0:*'; diag | grep -c 'n.écoute pas')" "1"
+eq "porte muette" "$(faux ss 0; diag | grep -c 'n.écoute pas')" "1"
+eq "et le remede est le journal du panneau" "$(diag | grep -c 'journalctl -u wg-pi-web')" "1"
+eq "et c est un probleme" "$( ( source "$SRC"; TTY=""; AUTO=1; PATH=$SBIN:$OUTILS; load_settings; wake_diag ) >/dev/null 2>&1; echo $?)" "1"
+
+faux ss 0 'LISTEN 0 8 10.8.0.1:51822 0.0.0.0:*'
+faux ufw 0 'Status: active'
+eq "UFW actif sans la regle de la porte" "$(diag | grep -c 'sudo wg-pi web on')" "1"
+eq "et c est un probleme aussi" "$(diagrc)" "1"
+# La ligne telle que l affiche un vrai ufw 0.36.2 (Debian 12) pour la regle de
+# web_ufw_porte, releve par le bout en bout : la colonne « To » fait 27 caracteres.
+faux ufw 0 'Status: active' '' 'To                         Action      From' '--                         ------      ----' \
+  '10.8.0.1 51822/tcp on wg0  ALLOW       10.8.0.0/24                # wg-pi reveil'
+eq "la regle de la porte est reconnue" "$(diag | grep -c 'UFW')" "0"
+eq "et tout est en ordre avec UFW" "$(diagrc)" "0"
+faux ufw 0 'Status: active' '' 'To                         Action      From' '--                         ------      ----' \
+  '10.8.0.1 51823/tcp on wg0  ALLOW       10.8.0.0/24                # wg-pi reveil'
+eq "la regle d un autre port ne compte pas" "$(diag | grep -c 'sudo wg-pi web on')" "1"
+faux ufw 0 'Status: inactive'
+eq "UFW inactif : rien a verifier" "$(diag | grep -c 'UFW')" "0"
+sans ufw
+
+# « web off » referme la porte et retire son autorisation UFW en gardant la cle : ce n est
+# pas une panne, et le diagnostic ne doit pas le compter comme telle.
+faux ss 0
+echo 'enabled=0' >> "$TMP/etc/web.conf"
+eq "interface web coupee : la porte est fermee avec elle" "$(diag | grep -c 'interface web est désactivée')" "1"
+eq "et ce n est pas compte comme un probleme" "$(diagrc)" "0"
+# Une cle sans port : la porte ne s ouvre jamais, et le journal du panneau ne dirait rien.
+echo 'wake_key=sha256$0123456789abcdef' > "$TMP/etc/web.conf"
+eq "cle sans port : le remede est de recreer la cle" "$(diag | grep -c 'sudo wg-pi web cle-reveil')" "1"
+eq "et c est un probleme" "$(diagrc)" "1"
+sans ss
+: > "$TMP/etc/web.conf"
+
+eq "wg-pi check passe par wake_diag" "$(sed -n '/^cmd_check() {/,/^}/p' "$SCRIPT" | grep -cF 'wake_diag || (( problems++ ))')" "1"
+eq "l aide cite la cle de reveil" "$(run usage | grep -c 'web cle-reveil .--choisir|off.')" "1"
+eq "la version est 1.10.0" "$(grep -c '^readonly WGPI_VERSION="1.10.0"$' "$SCRIPT")" "1"
 
 echo
 echo "  $pass réussi(s), $fail échoué(s)"

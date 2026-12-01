@@ -2,7 +2,7 @@
 
 Vérifications automatiques du script. Elles ne demandent ni Raspberry Pi, ni WireGuard, ni
 privilèges, **ni accès réseau** : les commandes dont le code dépend (`upnpc`, `ping`, `ip`,
-`iptables`, `dpkg-query`, `apt-config`, `systemctl`, `curl`) sont simulées par de faux
+`iptables`, `dpkg-query`, `apt-config`, `systemctl`, `curl`, `ss`, `ufw`) sont simulées par de faux
 exécutables, et le `PATH` est confiné à ces faux. Elles sont sans danger sur un Pi en
 production : `STATE_DIR`, `WG_DIR`, le verrou, le journal et le relevé sont tous redirigés
 vers un dossier temporaire.
@@ -21,13 +21,14 @@ problèmes, pas le premier.
 | `lint.sh` | les mêmes contrôles que la CI : fins de ligne LF, `bash -n`, `shellcheck -S warning` |
 | `helpers.sh` | les petites fonctions pures : adresses, CIDR, ports, noms, échappement JSON |
 | `access.sh` | la couche d'accès : lecture, requêtes, validation, écriture avec purge des références mortes |
-| `cli-access.sh` | les commandes `group`, `resource`, `access`, les mises à jour, et les codes de retour |
+| `cli-access.sh` | les commandes `group`, `resource`, `access`, les mises à jour, et les codes de retour ; le réveil : `wake` (refus, envoi sur 127.0.0.1, journal, `--etat`), la clé par `web`, et son diagnostic dans `check` |
 | `engine.sh` | le générateur de plan `access_rules_plan` : les lignes `iptables` produites, texte pour texte |
 | `apply.sh` | l'application : bascule A/B, annulation automatique, état lu dans le noyau |
 | `json.sh` | la sortie de `wg-pi json`, validée par `python3` et non à l'œil |
-| `python.sh` | le Python du panneau, **exécuté** : avertissements, validation des règles, motifs |
+| `python.sh` | le Python du panneau, **exécuté** : avertissements, validation des règles, motifs, contrôles de la porte du réveil (ordre, blocage, anti-rafale) ; puis des serveurs d'essai sur 127.0.0.1, interrogés pour de vrai : les routes du réveil dans le panneau, et la porte du raccourci elle-même (réponses, plafonds, source hors VPN, liaison sans `wg0`) |
+| `reveil.sh` | le Python du réveil, **exécuté** : paquet magique, trames ARP, classement, envoi sur 127.0.0.1, codes d'erreur de la sonde |
 | `ui.sh` | le JavaScript du panneau, **exécuté** sous un faux DOM (`lib/dom-stub.js`) |
-| `role.sh` | le compte de consultation : ce qu'il voit, ce qui lui est refusé |
+| `role.sh` | le compte de consultation : ce qu'il voit, ce qui lui est refusé, et qu'il peut réveiller ; la clé de réveil : stockage, refus (trop courte, accentuée, égale à un mot de passe), règle UFW posée et retirée, et clé du CLI reconnue par le panneau |
 | `detect-reachability.sh` | `detect_reachability` : la ligne peut-elle recevoir une connexion entrante ? |
 | `firewall.sh` | le pare-feu généré : sa syntaxe, sa structure, et son **exécution** sous commandes simulées |
 | `heredoc.sh` | le code embarqué compile, aucune fonction n'y est déclarée deux fois, et aucun texte affiché n'a perdu son apostrophe |
@@ -40,9 +41,17 @@ français sans dérouler toute l'installation.
 
 ## Bout en bout, sur un vrai noyau
 
-`e2e.sh` et `e2e-migration.sh` ne sont **pas** lancés par `run-all.sh` : ils installent
-réellement, montent une interface `wg0`, posent de vraies règles `iptables` et désinstallent.
-Ils demandent un conteneur avec `systemd` et `NET_ADMIN`. Voir [e2e-lancer.md](e2e-lancer.md).
+`e2e.sh`, `e2e-migration.sh`, `e2e-reveil-maj.sh` et `e2e-reveil-lan.sh` ne sont **pas**
+lancés par `run-all.sh` : ils installent réellement, montent une interface `wg0`, posent de
+vraies règles `iptables` et désinstallent. Ils demandent un conteneur avec `systemd` et
+`NET_ADMIN`. Voir [e2e-lancer.md](e2e-lancer.md).
+
+| Fichier | Rôle |
+|---|---|
+| `e2e.sh` | installation, filtrage, panneau par HTTPS réel, sauvegarde, désinstallation, restauration ; le réveil : association figée, voyant sur une vraie sonde ARP, porte du raccourci (200, 405, 401, 429, source hors du VPN), panneau sans `wg0` et porte qui suit son retour |
+| `e2e-migration.sh` | mise à jour depuis une version antérieure, migration du pare-feu |
+| `e2e-reveil-maj.sh` | mise à jour de la version publiée vers celle du réveil : panneau sur 443, port 51822 déjà pris, la porte prend 51823 |
+| `e2e-reveil-lan.sh` | lancé **depuis l'hôte** : une seconde machine sur le même réseau Docker reçoit le vrai paquet magique, puis est refusée par la porte malgré sa route vers le VPN |
 
 C'est le seul moyen de prouver qu'un jeu de règles est accepté par un noyau — et `e2e.sh` a
 déjà attrapé une régression qu'aucun test unitaire ne voyait.
@@ -152,9 +161,13 @@ de sauts sans aucun des TTL sondés, par exemple `"9=1.1.1.1"`.
 
 - Le **rendu visuel** du panneau : le JavaScript est exécuté et ses sorties vérifiées, mais
   rien ne regarde la mise en page, les couleurs ni le thème sombre.
-- Les **routes HTTP** du panneau : le Python est exercé fonction par fonction, et `role.sh`
-  vérifie le point d'application du rôle, mais aucune requête n'est envoyée à un vrai serveur
-  par `run-all.sh`. Un conteneur de bout en bout est nécessaire pour cela.
+- Les **routes HTTP** du panneau, hors réveil : le Python est exercé fonction par fonction,
+  et `role.sh` vérifie le point d'application du rôle, mais seules les routes du réveil et
+  la porte du raccourci reçoivent de vraies requêtes (sur 127.0.0.1, par `python.sh`). Un
+  conteneur de bout en bout est nécessaire pour le reste.
+- Le **vrai envoi** du paquet de réveil sur la carte de la maison, et la sonde ARP : les
+  tests détournent l'envoi vers 127.0.0.1, et la sonde exige root et `AF_PACKET`. Le bout
+  en bout les couvre (`e2e-reveil-lan.sh` pour l'envoi, `e2e.sh` pour la sonde).
 - Ce qu'un conteneur n'est pas : le comportement réel de l'UPnP et de DuckDNS, la détection
   d'opérateur, la cohabitation avec UFW et Docker **installés sur le Pi**, et les performances
   de chiffrement sur du matériel ARM.

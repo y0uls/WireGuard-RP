@@ -1046,6 +1046,328 @@ Object.keys(TITRES).forEach(function (cle) {
 app.montrerOnglet("nimporte-quoi");
 eq("une section inconnue retombe sur Appareils", env.doc.title, "Appareils · wg-pi");
 
+/* --- le reveil a distance --------------------------------------------------- */
+/* Le faux DOM cree chaque identifiant a part : on reproduit ici l imbrication de la page,
+   pour que le texte de la carte soit celui de sa liste, comme dans app_page. */
+env.doc.getElementById("reveil-card").appendChild(env.doc.getElementById("reveil-list"));
+const accesReveil = {
+  mode: "ouvert", noyau: "inactif", groupes: [], ecoute: [],
+  ressources: [{id: "pc", libelle: "Serveur « Jeu »", cible: "192.168.1.18", mac: "cc:96:e5:20:8e:33"},
+               {id: "nas", libelle: "NAS", cible: "192.168.1.20", mac: ""}]
+};
+const SANS_CLE = {cle: false, port: null, adresse: "10.8.0.1"};
+function etatReveil(reveil, acces) {
+  return {acces: acces || accesReveil, peers: [], server: {}, time: 50, reveil: reveil || SANS_CLE};
+}
+function texte(n) { return stub.textOf(n); }
+function carte() { return env.doc.getElementById("reveil-card"); }
+function reveilCle() { return env.doc.getElementById("reveil-cle"); }
+function dlgBody() { return env.doc.getElementById("dlg-body"); }
+function clic(b) { if (b) { b.dispatchEvent({type: "click"}); } }
+/* Les marques posees par le panneau, retrouvees comme lui : par attribut, filtrees par valeur. */
+function marques(boite, id) {
+  return env.doc.getElementById(boite).querySelectorAll("[data-reveil-id]").filter(function (m) {
+    return m.getAttribute("data-reveil-id") === id;
+  });
+}
+function lignesReveil() { return env.doc.getElementById("reveil-list").querySelectorAll("[data-reveil-id]"); }
+function tuile(id) { return marques("res-list", id)[0] || null; }
+function reveillerDans(m) {
+  if (!m) { return null; }
+  return stub.findAll(m, "BUTTON").filter(function (b) { return stub.textOf(b) === "Réveiller"; })[0] || null;
+}
+/* Le bouton de la carte d abord, celui de la tuile sinon. */
+function bouton(id) { return reveillerDans(marques("reveil-list", id)[0]) || reveillerDans(tuile(id)); }
+function voyantDe(m) { return m ? m.querySelectorAll("[data-voyant]")[0] || null : null; }
+function leve(fn) {
+  try { fn(); return false; } catch (e) { console.log("       leve : " + e.message); return true; }
+}
+/* Le texte que voit le compte de consultation : tout sous-arbre marque « data-admin » est
+   masque par la feuille de style, il ne compte donc pas. */
+function texteLecture(n) {
+  if (!n || (n.getAttribute && n.getAttribute("data-admin") !== null)) { return ""; }
+  return (n._text || "") + (n.children || []).map(texteLecture).join("");
+}
+function rendreReveil(reveil, acces) {
+  app.setState(etatReveil(reveil, acces));
+  app.renderReveil();
+  app.renderGroupes();
+  app.renderCleReveil();
+}
+function carteSans() {
+  rendreReveil(null, Object.assign({}, accesReveil, {ressources: [accesReveil.ressources[1]]}));
+  return carte();
+}
+/* « constructor » est une cle heritee de tout objet litteral : une table d etats qui en
+   serait un rendrait une fonction, et la ligne afficherait n importe quoi. */
+function texteAvec(id) {
+  rendreReveil(null, Object.assign({}, accesReveil, {
+    ressources: [{id: id, libelle: "Machine " + id, cible: "192.168.1.30", mac: "aa:bb:cc:dd:ee:01"}]
+  }));
+  return texte(carte());
+}
+function cleSans() { app.setState(etatReveil(SANS_CLE)); app.renderCleReveil(); return reveilCle(); }
+function cleAvec(reveil) { app.setState(etatReveil(reveil)); app.renderCleReveil(); return reveilCle(); }
+
+if (typeof app.renderReveil !== "function" || typeof app.renderCleReveil !== "function") {
+  ko("la couture de test n expose pas renderReveil ni renderCleReveil");
+} else {
+  try {
+    rendreReveil();
+    eq("la carte est visible", carte().hidden, false);
+    eq("une seule ligne", lignesReveil().length, 1);
+    eq("le bouton n est pas reserve a l admin", bouton("pc").getAttribute("data-admin"), null);
+    contient("la ligne montre l adresse de la machine", texte(carte()), "192.168.1.18");
+    app.appliquerEtats([{id: "pc", etat: "autre"}]);
+    contient("l etat autre est explique", texte(carte()), "une autre machine répond à cette adresse");
+    app.appliquerEtats([{id: "pc", etat: "allume"}]);
+    contient("l etat allume", texte(carte()), "allumé");
+    eq("le voyant de la carte suit", voyantDe(lignesReveil()[0]).getAttribute("data-etat"), "allume");
+    eq("celui de la tuile aussi", voyantDe(tuile("pc")).getAttribute("data-etat"), "allume");
+    app.appliquerEtats([{id: "pc", etat: "eteint"}]);
+    contient("l etat eteint", texte(carte()), "éteint");
+    app.appliquerEtats([{id: "pc", etat: "constructor"}]);
+    contient("un etat inconnu du panneau reste inconnu", texte(carte()), "état inconnu");
+    /* Un releve a l identique ne reconstruit pas la carte : le bouton que l on vise, et la
+       garde anti-double-envoi qu il porte, survivent au rafraichissement. */
+    const avantReleve = bouton("pc");
+    app.renderReveil();
+    eq("un rendu identique ne reconstruit pas la carte", bouton("pc") === avantReleve, true);
+    eq("sans ressource reveillable, la carte est cachee", carteSans().hidden, true);
+    contient("un identifiant constructor reste inconnu", texteAvec("constructor"), "état inconnu");
+    rendreReveil();
+    contient("la tuile du groupe porte le bouton", texte(tuile("pc")), "Réveiller");
+    eq("le bouton de la tuile n est pas reserve a l admin",
+       reveillerDans(tuile("pc")).getAttribute("data-admin"), null);
+    eq("la tuile sans MAC n a pas de bouton", bouton("nas"), null);
+    eq("un seul bouton Réveiller parmi les ressources",
+       stub.findAll(env.doc.getElementById("res-list"), "BUTTON").filter(function (b) {
+         return stub.textOf(b) === "Réveiller";
+       }).length, 1);
+    contient("sans cle : desactive", texte(cleSans()), "désactivé");
+    contient("adresse complete par ressource", texte(cleAvec({cle: true, port: 51822, adresse: "10.8.0.1"})), "http://10.8.0.1:51822/api/v1/reveil/pc");
+    contient("instructions iPhone", app.instructionsRaccourci("10.8.0.1", 51822, "pc", ""), "Régler le VPN");
+    contient("Android : VPN permanent", app.instructionsRaccourci("10.8.0.1", 51822, "pc", ""), "VPN permanent");
+    contient("sans cle, une place pour la sienne", app.instructionsRaccourci("10.8.0.1", 51822, "pc", ""), "Bearer <votre clé>");
+    contient("Android : la ligne cURL",
+             app.instructionsRaccourci("10.8.0.1", 51822, "pc", "k"),
+             'curl -X POST -H "Authorization: Bearer k" http://10.8.0.1:51822/api/v1/reveil/pc');
+    eq("un etat sans « reveil » ne leve pas", leve(function () { app.setState({peers: [], server: {}, time: 1}); app.renderCleReveil(); app.renderReveil(); }), false);
+
+    /* Le compte de consultation « voit seulement si une clé existe » : ni la porte, ni les
+       adresses, ni les boutons Copier, ni la marche à suivre. Tout cela est donc marqué
+       « data-admin », que la feuille de style masque pour lui. */
+    const blocCle = cleAvec({cle: true, port: 51822, adresse: "10.8.0.1"});
+    const vuLecture = texteLecture(blocCle);
+    contient("la consultation voit qu une cle existe", vuLecture, "Clé créée");
+    eq("mais pas la porte", vuLecture.indexOf("10.8.0.1"), -1);
+    eq("ni les adresses de reveil", vuLecture.indexOf("http://"), -1);
+    eq("ni la marche a suivre", vuLecture.indexOf("Bearer"), -1);
+    eq("ni les boutons de gestion", vuLecture.indexOf("Générer"), -1);
+    const urlLignes = stub.findAll(blocCle, "DIV").filter(function (d) {
+      return stub.textOf(d).indexOf("http://") >= 0 && d.getAttribute("data-admin") !== null;
+    });
+    eq("chaque ligne d adresse porte data-admin", urlLignes.length, 1);
+    /* Le bouton Copier porte aussi la marque lui-meme : deplace un jour hors de sa ligne, il
+       resterait masque pour la consultation. */
+    const copies = stub.findAll(urlLignes[0] || blocCle, "BUTTON");
+    eq("la ligne d adresse a son bouton Copier", copies.length, 1);
+    eq("et le bouton Copier en porte aussi lui-meme",
+       copies.filter(function (b) { return b.getAttribute("data-admin") === null; }).length, 0);
+    contient("sans cle, la consultation lit que le reveil est desactive", texteLecture(cleSans()), "désactivé");
+  } catch (e) {
+    ko("le reveil a distance leve : " + (e && e.stack ? e.stack : e));
+  }
+}
+
+/* La partie asynchrone du reveil, jouee dans la chaine finale. Chaque cas pose ses
+   reponses dans env.etat.reponses, et les retire avant le suivant. */
+function casReveil() {
+  const CLE = "abcdefghij0123456789abcdefghij01";
+  const AVERTISSEMENT = "Les raccourcis déjà installés cesseront de fonctionner jusqu'à leur mise à jour.";
+  let heure = 0, repere = 0;
+  function requetes(url) { return env.requetes.filter(function (q) { return q.url === url; }); }
+  function marquer() { repere = env.requetes.length; }
+  function requetesDepuis(url) {
+    return env.requetes.slice(repere).filter(function (q) { return q.url === url; }).length;
+  }
+  function vider() { Object.keys(env.etat.reponses).forEach(function (k) { delete env.etat.reponses[k]; }); }
+  function toastTexte() { return env.doc.getElementById("toast").textContent; }
+  function ok200(data) { return {status: 200, data: data}; }
+
+  if (typeof app.majEtatReveil !== "function" || typeof app.setHorloge !== "function") {
+    ko("la couture de test n expose pas majEtatReveil ni setHorloge");
+    return Promise.resolve();
+  }
+  /* Une reponse generique laissee par un cas precedent repondrait a toutes les routes. */
+  env.etat.reponse = null;
+  env.doc.hidden = false;
+  app.setHorloge(function () { return heure; });
+  rendreReveil();
+  /* Un premier reveil, loin dans le passe de l horloge fictive : son rythme rapide est
+     termine bien avant les interrogations qui suivent. */
+  heure = -500000;
+  env.requetes.length = 0;
+  env.etat.reponses["/api/reveil/pc"] = ok200({ok: true});
+  clic(bouton("pc"));
+  clic(bouton("pc"));
+  return tic().then(function () {
+    eq("un double clic n envoie qu une requete", requetes("/api/reveil/pc").length, 1);
+    contient("le toast nomme la machine", toastTexte(), "Paquet de réveil envoyé à Serveur « Jeu »");
+    eq("le bouton revient une fois la reponse arrivee", bouton("pc").disabled, false);
+    vider();
+    env.requetes.length = 0;
+    heure = 0;
+    env.etat.reponses["/api/etat-reveil"] = ok200([{id: "pc", etat: "eteint"}]);
+    app.majEtatReveil(0);
+    /* Vingt secondes plus tard selon l horloge, mais la premiere est encore en vol. */
+    app.majEtatReveil(20000);
+    return tic();
+  }).then(function () {
+    app.majEtatReveil(1000);
+    eq("une premiere interrogation, pas d empilement", requetes("/api/etat-reveil").length, 1);
+    contient("la reponse passe aux voyants", texte(carte()), "éteint");
+    app.majEtatReveil(10000);
+    return tic();
+  }).then(function () {
+    eq("pas de nouvelle interrogation avant 15 s", requetes("/api/etat-reveil").length, 1);
+    app.majEtatReveil(16000);
+    return tic();
+  }).then(function () {
+    eq("nouvelle interrogation apres 15 s", requetes("/api/etat-reveil").length, 2);
+    /* Un reveil a « heure » : le releve qui le precede remet le compteur a cet instant. */
+    heure = 100000;
+    app.majEtatReveil(heure);
+    return tic();
+  }).then(function () {
+    env.etat.reponses["/api/reveil/pc"] = ok200({ok: true});
+    clic(bouton("pc"));
+    return tic();
+  }).then(function () {
+    env.etat.reponses["/api/etat-reveil"] = ok200([{id: "pc", etat: "allume"}]);
+    marquer();
+    app.majEtatReveil(heure + 4000);
+    return tic();
+  }).then(function () {
+    eq("rythme rapide apres un reveil", requetesDepuis("/api/etat-reveil"), 1);
+    contient("et la machine allumee se voit", texte(carte()), "allumé");
+    app.majEtatReveil(heure + 8000);
+    return tic();
+  }).then(function () {
+    eq("le rythme rapide s arrete quand la machine est allumee", requetesDepuis("/api/etat-reveil"), 1);
+    env.doc.hidden = true;
+    app.majEtatReveil(heure + 60000);
+    return tic();
+  }).then(function () {
+    eq("onglet cache : aucune interrogation", requetesDepuis("/api/etat-reveil"), 1);
+    env.doc.hidden = false;
+    /* Une machine qui ne s allume pas : le rythme rapide cesse au bout de deux minutes. */
+    heure = 1000000;
+    env.etat.reponses["/api/etat-reveil"] = ok200([{id: "pc", etat: "eteint"}]);
+    app.majEtatReveil(heure);
+    return tic();
+  }).then(function () {
+    clic(bouton("pc"));
+    return tic();
+  }).then(function () {
+    marquer();
+    app.majEtatReveil(heure + 118000);
+    return tic();
+  }).then(function () {
+    app.majEtatReveil(heure + 122000);
+    return tic();
+  }).then(function () {
+    eq("le rythme rapide cesse apres deux minutes", requetesDepuis("/api/etat-reveil"), 1);
+    /* Sans ressource reveillable, rien a demander. */
+    vider();
+    marquer();
+    app.setState(etatReveil(null, Object.assign({}, accesReveil, {ressources: [accesReveil.ressources[1]]})));
+    app.majEtatReveil(heure + 999000);
+    return tic();
+  }).then(function () {
+    eq("sans ressource reveillable, aucune interrogation", requetesDepuis("/api/etat-reveil"), 0);
+    /* La cle generee : montree une fois, dans la fenetre, puis effacee. */
+    vider();
+    rendreReveil();
+    env.requetes.length = 0;
+    env.etat.reponses["/api/cle-reveil/generer"] = ok200({cle: CLE, port: 51822, adresse: "10.8.0.1"});
+    const gen = boutonTexte(reveilCle(), "Générer une clé");
+    eq("le bouton de generation est propose", !!gen, true);
+    clic(gen);
+    /* Aucune cle en place : rien a casser, donc rien a confirmer. */
+    eq("sans cle, la generation part sans confirmation", requetes("/api/cle-reveil/generer").length, 1);
+    return tic();
+  }).then(function () {
+    contient("la cle generee est montree une fois", texte(dlgBody()), CLE);
+    contient("avec la marche a suivre qui la porte", texte(dlgBody()), "Bearer " + CLE);
+    eq("la cle n est pas recopiee dans le bloc", texte(reveilCle()).indexOf(CLE), -1);
+    clic(boutonTexte(dlgBody(), "Fermer"));
+    eq("puis disparait de la fenetre et du bloc", (texte(dlgBody()) + texte(reveilCle())).indexOf(CLE), -1);
+    eq("et n est gardee nulle part ailleurs",
+       (toastTexte() + JSON.stringify(global.localStorage._d || {})).indexOf(CLE), -1);
+    /* Une cle existe deja : en generer une autre revoque celle que chaque raccourci du
+       telephone utilise. Le panneau demande donc confirmation AVANT tout envoi. */
+    env.requetes.length = 0;
+    app.setState(etatReveil({cle: true, port: 51822, adresse: "10.8.0.1"}));
+    app.renderCleReveil();
+    clic(boutonTexte(reveilCle(), "Générer une clé"));
+    eq("avec une cle, generer ne part pas sans confirmation", requetes("/api/cle-reveil/generer").length, 0);
+    contient("la confirmation propose de remplacer la cle", texte(dlgBody()), "Remplacer la clé de réveil ?");
+    contient("et dit ce qui cessera de marcher", texte(dlgBody()), AVERTISSEMENT);
+    clic(boutonTexte(dlgBody(), "Annuler"));
+    return tic();
+  }).then(function () {
+    eq("refusee, la confirmation n envoie rien", requetes("/api/cle-reveil/generer").length, 0);
+    clic(boutonTexte(reveilCle(), "Générer une clé"));
+    const confirmation = stub.findAll(dlgBody(), "FORM")[0];
+    eq("la confirmation est un formulaire", !!confirmation, true);
+    if (confirmation) { confirmation.dispatchEvent({type: "submit"}); }
+    return tic();
+  }).then(function () {
+    eq("acceptee, la generation part une fois", requetes("/api/cle-reveil/generer").length, 1);
+    contient("et la nouvelle cle est montree", texte(dlgBody()), CLE);
+    clic(boutonTexte(dlgBody(), "Fermer"));
+    eq("puis effacee a la fermeture", texte(dlgBody()).indexOf(CLE), -1);
+    /* Choisir sa cle remplace aussi celle en place : la fenetre le dit, et seulement alors. */
+    clic(boutonTexte(reveilCle(), "Choisir ma clé"));
+    contient("avec une cle, choisir avertit du remplacement", texte(dlgBody()), AVERTISSEMENT);
+    app.setState(etatReveil(SANS_CLE));
+    app.renderCleReveil();
+    /* La cle choisie : le serveur juge, le panneau montre sa reponse telle quelle. */
+    vider();
+    env.requetes.length = 0;
+    env.etat.reponses["/api/cle-reveil/choisir"] = {ok: false, status: 400,
+      data: {error: "La clé ne doit contenir que des lettres, chiffres et symboles, sans espace ni accent."}};
+    clic(boutonTexte(reveilCle(), "Choisir ma clé"));
+    const corps = dlgBody();
+    eq("sans cle, choisir n avertit de rien", texte(corps).indexOf(AVERTISSEMENT), -1);
+    const champCle = inpDe(corps, "cle-choisie");
+    eq("la fenetre de choix porte son champ", !!champCle, true);
+    if (!champCle) { return null; }
+    champCle.value = "une clé avec espace";
+    stub.findAll(corps, "FORM")[0].dispatchEvent({type: "submit"});
+    return tic();
+  }).then(function () {
+    const envoi = requetes("/api/cle-reveil/choisir")[0];
+    eq("la cle choisie part telle quelle", envoi && envoi.body && envoi.body.cle, "une clé avec espace");
+    contient("le refus du serveur est montre", toastTexte(), "sans espace ni accent");
+    /* Fermee - ici par Annuler, apres ce refus -, la fenetre ne garde pas la cle tapee. Un
+       vrai navigateur emet alors « close », comme pour Echap ou la croix ; le faux DOM ne
+       l emet pas. On le simule pour CETTE fenetre, le temps d un clic. */
+    const fenetre = env.doc.getElementById("dlg");
+    const champTape = inpDe(dlgBody(), "cle-choisie");
+    fenetre.open = true;
+    fenetre.close = function () { fenetre.open = false; fenetre.dispatchEvent({type: "close"}); };
+    clic(boutonTexte(dlgBody(), "Annuler"));
+    fenetre.close = function () {};
+    delete fenetre.open;
+    eq("annulee, la fenetre de choix vide le champ de la cle", champTape ? champTape.value : null, "");
+    eq("et la retire de la page", inpDe(dlgBody(), "cle-choisie"), undefined);
+    vider();
+    app.setHorloge(Date.now);
+  });
+}
+
 /* --- les trois cas qui demandent d ATTENDRE une reponse ---------------------- */
 /* Tout ce qui precede est synchrone. Ici le code sous test traite une REPONSE : il faut
    donc laisser tourner les microtaches entre chaque etape. Le resume final part a la fin
@@ -1190,6 +1512,10 @@ Promise.resolve()
     eq("elle n a pas ete remplacee par Mises a jour", corps.indexOf("Paquets du système"), -1);
     eq("et elle est toujours la", corps.indexOf("dresse") >= 0, true);
   })
+  /* Le reveil a distance : ce qui part, quand, et ce qui n en reste pas. L horloge est
+     fictive, posee par setHorloge : le panneau la consulte partout, au clic comme au
+     releve, et un test qui attendrait quinze secondes de vraie horloge ne tournerait pas. */
+  .then(function () { return casReveil(); })
   .then(function () {
     console.log("");
     console.log("  " + pass + " réussi(s), " + fail + " échoué(s)");
